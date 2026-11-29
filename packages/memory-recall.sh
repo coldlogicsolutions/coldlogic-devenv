@@ -157,6 +157,7 @@ else
   echo 'Shared memory (coldlogic). The `memory` MCP server (mcp__memory__* tools) is a memory shared across projects, machines and sessions. Built-in auto memory is still on here and stays on this machine: save to the shared store what another project, machine or session should know.'
 fi
 echo "Save with memory_store when you learn something a later session would need and couldn't get from the code, git history or CLAUDE.md: a correction or preference from the user, a decision and its reason, a constraint, where something lives. Don't save what the repository already records, or what only matters to this conversation. Search first, and update the existing memory rather than adding a second one. Updating and deleting ask the user."
+echo "Read memory_store's result: if refused, nothing was saved. Plain memory_update changes only metadata and tags; to change text, pass versioned: true, updates.content, updates.reason, no updates.tags (the scope tag stays) and the full content_hash from memory_search or memory_list. Don't pass restore_deleted unless the user asks for a deleted memory back, nor conversation_id to get past a refusal."
 echo "Write the first line as a one-line summary; details go on later lines. Give every memory exactly one scope tag:"
 default=" (the default)"
 if [ -n "$project" ]; then
