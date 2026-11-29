@@ -793,12 +793,15 @@ in
 
       # The memory store's rules (memoryRules) and recall hook (memoryHooks).
       # A module of its own because the rules and hooks here are written as
-      # attribute paths, which a generated set can't join.
+      # attribute paths, which a generated set can't join. And the settings
+      # link's target, a file in a store directory of its own (#157), in a
+      # file the other modules that generate the settings import too.
       imports = [
         {
           claude.code.permissions.rules = memoryRules;
           claude.code.hooks = memoryHooks;
         }
+        ./modules/claude-settings-dir.nix
       ];
 
       # Decides each tool call from what it would run (packages/claude-guard.py).
