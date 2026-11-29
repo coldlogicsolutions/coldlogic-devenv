@@ -38,6 +38,7 @@ notice() {
 UNREACHABLE="couldn't be reached"
 OPEN_OFF='Shared memory (coldlogic). Built-in auto memory is off in this project.'
 OPEN_ON='Built-in auto memory is still on here and stays on this machine'
+UPDATE="Read memory_store's result: if refused, nothing was saved. Plain memory_update changes only metadata and tags; to change text, pass versioned: true, updates.content, updates.reason, no updates.tags (the scope tag stays) and the full content_hash from memory_search or memory_list. Don't pass restore_deleted unless the user asks for a deleted memory back, nor conversation_id to get past a refusal."
 
 # The stub: logs each call as a `call` line then one argument per line, and
 # answers by the tag (with / and : turned into _): <key>.sleep is a delay in
@@ -182,6 +183,8 @@ ok_run() { [ "$code" = 0 ] && [ -z "$err" ]; }
 silent() { ok_run && [ -z "$out" ]; }
 has() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac }
 lacks() { ! has "$1"; }
+# The lines of $out that name an option the text must not recommend.
+discouraged() { printf '%s\n' "$out" | grep -E 'restore_deleted|conversation_id'; }
 line() { printf '%s\n' "$out" | grep -qxF -- "$1"; }
 calls() { [ "$(grep -cx call "$log")" = "$1" ]; }
 logged() { grep -qxF -- "$1" "$log"; }
@@ -205,6 +208,13 @@ section() {
 section_within() { [ "$(section "$1" | jq -Rs length)" -le "$2" ]; }
 section_has() { section "$1" | grep -qF -- "$2"; }
 section_is() { [ "$(section "$1")" = "$2" ]; }
+# rest <tag...>: the code points in $out outside those tags' sections.
+rest() {
+  local left t
+  left="$(chars)"
+  for t in "$@"; do left=$((left - $(section "$t" | jq -Rs length))); done
+  echo "$left"
+}
 # The block, in order: label, then the headings in the order given.
 headings_are() {
   [ "$(printf '%s\n' "$out" | grep '^## ' | tr '\n' ' ')" = "$1" ]
@@ -472,6 +482,8 @@ run -- --url "$base" --user derekjw --auto-memory-off --dir "$case_dir/r"
 check "auto memory off: the 'off' opening" has "$OPEN_OFF"
 check "... and not the 'on' one" lacks "$OPEN_ON"
 check "... the first line is the opening" [ "$(printf '%s\n' "$out" | head -n1)" = "$OPEN_OFF The \`memory\` MCP server (mcp__memory__* tools) is the only memory, shared across projects, machines and sessions." ]
+check "... how to update a memory" line "$UPDATE"
+check "... the options to avoid, named in that line only" [ "$(discouraged)" = "$UPDATE" ]
 run -- --url "$base" --user derekjw --dir "$case_dir/r"
 check "auto memory on: the 'on' opening" has "$OPEN_ON"
 check "... and not the 'off' one" lacks "$OPEN_OFF"
@@ -479,6 +491,8 @@ check "... the session's tags named" line "- $P: about this repository (the defa
 check "... the user tag" line "- $U: about the user, across their projects"
 check "... the org tag" line "- $O: for every Cold Logic project"
 check "... what to save" has "Save with memory_store when you learn something a later session would need"
+check "... how to update a memory" line "$UPDATE"
+check "... the options to avoid, named in that line only" [ "$(discouraged)" = "$UPDATE" ]
 check "... the first line is a summary, one scope tag" line "Write the first line as a one-line summary; details go on later lines. Give every memory exactly one scope tag:"
 check "... how to find the rest" line "Only first lines are listed below, newest first. Use memory_search or memory_list with the scope tag for the rest, or for a memory's full text."
 check "the store is down: the text is still printed" has "Save with memory_store"
@@ -525,6 +539,8 @@ for flag in "" --auto-memory-off; do
   check "... the project section within 4,000" section_within "$LP" 4000
   check "... the user section within 1,000" section_within "$LU" 1000
   check "... the org section within 2,000" section_within "$O" 2000
+  rest="$(rest "$LP" "$LU" "$O")"
+  check "... the rest within 2,000 ($rest)" [ "$rest" -le 2000 ]
   check "... each scope shows some" [ "$(section "$LU" | grep -c '^- \[')" -gt 0 ]
 done
 
