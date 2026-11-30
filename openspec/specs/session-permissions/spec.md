@@ -149,19 +149,6 @@ Tested by: manually, by the checklist in the #64 follow-up.
 - **WHEN** a session runs a command that writes under `<other project>.worktrees`
 - **THEN** the sandbox denies it
 
-### Requirement: Sessions keep devenv's runtime dirs in the devenv cache
-The generated Claude Code settings SHALL set `XDG_RUNTIME_DIR` to `<home>/.cache/devenv/run`, so `devenv shell` in a session creates its runtime dir inside a path the sandbox already allows, and a session SHALL need no `/tmp` write access for it.
-
-Tested by: manually, by the checklist in the #64 follow-up.
-
-#### Scenario: Generated settings name the runtime dir
-- **WHEN** the shell is entered and the settings are generated
-- **THEN** `.env.XDG_RUNTIME_DIR` in `.claude/settings.json` is `<home>/.cache/devenv/run`
-
-#### Scenario: A new agent worktree's runtime dir
-- **WHEN** a session runs `devenv shell --quiet -- true` for the first time in a new `<main checkout>.worktrees/agent-x`
-- **THEN** devenv creates `<home>/.cache/devenv/run/devenv-<hash>` and the command doesn't fail on the sandbox
-
 ### Requirement: Generated settings name the checkout they were generated for
 The generated Claude Code settings SHALL set `COLDLOGIC_SESSION_ROOT` to the root of the checkout they were generated in. A session carries it into every command it runs, so a shell entered elsewhere can tell that it isn't in the checkout the session reads its Claude Code files from (session-notices).
 
@@ -246,3 +233,24 @@ Tested by: the settings self-check in `devenv.nix`, in the gate's configured bui
 - **THEN** the settings self-check fails, so the shell doesn't build, even where the project added the entry itself
 - **AND** the failure names each covering entry and the host, and says to narrow the entry or unset `COLDLOGIC_MEMORY_URL`
 - **AND** `example.ts.net` or `*.other.ts.net` alone doesn't fail it
+
+### Requirement: The sandbox lets a session's devenv keep its runtime dirs in the devenv cache
+The sandbox's write list SHALL cover `<home>/.cache/devenv/run`, where a session's `devenv` keeps its runtime dirs (session-runtime-dir), so a session SHALL need no `/tmp` or `/run/user/<uid>` write access for them. The generated Claude Code settings SHALL NOT set `XDG_RUNTIME_DIR` (#163).
+
+Tested by: the gate's `runtime dir` steps, for what devenv receives; the change's live verification, for the sandbox.
+
+#### Scenario: Generated settings carry no runtime dir
+- **WHEN** the shell is entered and the settings are generated
+- **THEN** `.env` in `.claude/settings.json` has no `XDG_RUNTIME_DIR`
+
+#### Scenario: A new agent worktree's runtime dir
+- **WHEN** a session runs `devenv shell --quiet -- true` for the first time in a new `<main checkout>.worktrees/agent-x`
+- **THEN** devenv creates `<home>/.cache/devenv/run/devenv-<hash>` and the command doesn't fail on the sandbox
+
+#### Scenario: The sandbox allows the base
+- **WHEN** the settings are generated
+- **THEN** `sandbox.filesystem.allowWrite` holds `~/.cache/devenv`, which covers the base and every runtime dir under it
+
+#### Scenario: What a session's command sees
+- **WHEN** a session on Linux runs `printenv XDG_RUNTIME_DIR` from its Bash tool, with or without `devenv shell --quiet --` in front
+- **THEN** it prints the login session's own value, such as `/run/user/1000`
