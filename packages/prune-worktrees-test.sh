@@ -149,7 +149,8 @@ fresh() {
   git clone -q "$case_dir/origin.git" "$main" 2>/dev/null
   printf '%s\n' '.devenv*' /.claude/worktrees/ /.claude/settings.json .mcp.json \
     node_modules/ target/ result 'result-*' '.env' .dev.vars devenv.local.nix \
-    '/.claude/skills/openspec-*/' /.claude/commands/opsx >"$main/.gitignore"
+    '/.claude/skills/openspec*' /.claude/commands/opsx \
+    '/.agents/skills/openspec*' /.agents/skills/.openspec-target >"$main/.gitignore"
   echo base >"$main/file"
   git -C "$main" add -A
   git -C "$main" commit -qm base
@@ -176,6 +177,19 @@ wt() {
     git -C "$main" config "branch.${3:-$2}.description" test
   fi
 }
+# ospec <worktree>: the layout `openspec init` writes since 2.0.
+ospec() {
+  mkdir -p "$1/.agents/skills/openspec/references" "$1/.agents/skills/openspec-explore" "$1/.claude/skills"
+  echo x >"$1/.agents/skills/openspec/SKILL.md"
+  echo x >"$1/.agents/skills/openspec/references/answers.md"
+  echo x >"$1/.agents/skills/openspec-explore/SKILL.md"
+  echo x >"$1/.agents/skills/.openspec-target"
+  ln -s ../../.agents/skills/openspec "$1/.claude/skills/openspec"
+  ln -s ../../.agents/skills/openspec-explore "$1/.claude/skills/openspec-explore"
+}
+# ignore_all_agents: ignores .agents as a whole, a link by that name too, in
+# every worktree.
+ignore_all_agents() { echo /.agents >>"$main/.git/info/exclude"; }
 # on_recheck <command>: runs <command> at the second lsof call, the re-check
 # just before a removal, after every other check.
 on_recheck() {
@@ -353,9 +367,167 @@ for f in real-result-dir real-result-x link-result link-opsx skill-other opsx-ot
   check "(e5) ... and why" logged "ignored files that would be lost ("
 done
 
+# OpenSpec 2's layout: the skills in .agents/skills, a link to each from
+# .claude/skills, and whatever part of it a failed init leaves.
+for f in lines all; do
+  fresh
+  wt side x
+  commit_in "$w" one
+  merge_ff "$w"
+  [ "$f" = lines ] || ignore_all_agents
+  ospec "$w"
+  backdate "$w"
+  prune
+  check "(e6) OpenSpec 2's layout, $f of .agents ignored: removed" gone "$w"
+done
+
+for f in skill empty-skill target dangling-link empty-references skill-all-ignored; do
+  fresh
+  wt side x
+  commit_in "$w" one
+  merge_ff "$w"
+  case "$f" in
+    skill | skill-all-ignored)
+      [ "$f" = skill ] || ignore_all_agents
+      mkdir -p "$w/.agents/skills/openspec-explore"
+      echo x >"$w/.agents/skills/openspec-explore/SKILL.md"
+      ;;
+    empty-skill) mkdir -p "$w/.agents/skills/openspec-explore" ;;
+    target) mkdir -p "$w/.agents/skills" && echo x >"$w/.agents/skills/.openspec-target" ;;
+    dangling-link)
+      mkdir -p "$w/.claude/skills"
+      ln -s ../../.agents/skills/openspec-explore "$w/.claude/skills/openspec-explore"
+      ;;
+    empty-references)
+      mkdir -p "$w/.agents/skills/openspec/references"
+      echo x >"$w/.agents/skills/openspec/SKILL.md"
+      ;;
+  esac
+  backdate "$w"
+  prune
+  check "(e7) what a failed init leaves, $f: removed" gone "$w"
+done
+
+# Each $item is what the log must name. $case_dir/mine stands for the
+# developer's own directory, outside the worktree.
+for f in agents-other-skill agents-top-file skill-extra-file skill-nested-dir references-non-md \
+  references-link skill-md-link skill-dir-link target-link target-dir agents-link \
+  agents-skills-link claude-link-absolute claude-link-other-name claude-link-climbs; do
+  fresh
+  wt side x
+  commit_in "$w" one
+  merge_ff "$w"
+  mine="$case_dir/mine"
+  mkdir "$mine"
+  echo keep >"$mine/keep"
+  explore=.agents/skills/openspec-explore
+  link=.claude/skills/openspec-explore
+  case "$f" in
+    skill-dir-link | agents-link | agents-skills-link | claude-link-absolute | claude-link-climbs) ;;
+    *) ospec "$w" ;;
+  esac
+  case "$f" in
+    agents-other-skill)
+      item=.agents/skills/mine
+      ignore_all_agents
+      mkdir "$w/$item"
+      echo x >"$w/$item/SKILL.md"
+      ;;
+    agents-top-file)
+      item=.agents/notes.md
+      ignore_all_agents
+      echo x >"$w/$item"
+      ;;
+    skill-extra-file) item=$explore/notes.txt && echo x >"$w/$item" ;;
+    skill-nested-dir)
+      item=$explore/data
+      mkdir "$w/$item"
+      echo x >"$w/$item/x.md"
+      ;;
+    references-non-md) item=.agents/skills/openspec/references/secrets.env && echo x >"$w/$item" ;;
+    references-link) item=.agents/skills/openspec/references/x.md && ln -s "$mine/keep" "$w/$item" ;;
+    skill-md-link)
+      item=$explore/SKILL.md
+      ln -sf "$mine/keep" "$w/$item"
+      ;;
+    skill-dir-link)
+      item=$explore
+      mkdir -p "$w/.agents/skills"
+      ln -s "$mine" "$w/$item"
+      ;;
+    target-link)
+      item=.agents/skills/.openspec-target
+      ln -sf "$mine/keep" "$w/$item"
+      ;;
+    target-dir)
+      item=.agents/skills/.openspec-target
+      rm "$w/$item"
+      mkdir "$w/$item"
+      echo x >"$w/$item/f"
+      ;;
+    agents-link)
+      item=.agents
+      ignore_all_agents
+      ln -s "$mine" "$w/$item"
+      ;;
+    agents-skills-link)
+      item=.agents/skills
+      ignore_all_agents
+      mkdir "$w/.agents"
+      ln -s "$mine" "$w/$item"
+      ;;
+    claude-link-absolute)
+      item=$link
+      mkdir -p "$w/.claude/skills"
+      ln -s "$mine" "$w/$item"
+      ;;
+    claude-link-other-name)
+      item=$link
+      ln -sfn ../../.agents/skills/openspec "$w/$item"
+      ;;
+    claude-link-climbs)
+      item=$link
+      mkdir -p "$w/.claude/skills"
+      ln -s ../../.agents/skills/openspec-explore/../../../mine "$w/$item"
+      ;;
+  esac
+  backdate "$w"
+  prune
+  check "(e8) $f: kept" kept "$w"
+  check "(e8) ... and why" logged "ignored files that would be lost ($item)"
+  if [ -L "$w/$item" ]; then
+    check "(e8) ... with the link" [ -L "$w/$item" ]
+  else
+    check "(e8) ... with the file" [ -e "$w/$item" ]
+  fi
+  check "(e8) ... and nothing outside the worktree is touched" grep -qx keep "$mine/keep"
+done
+
+# A directory that can't be listed or searched isn't an empty one.
+if [ "$(id -u)" = 0 ]; then
+  echo "skip (e9): root reads a directory whatever its mode"
+else
+  for mode in 000 400 100; do
+    for d in .agents/skills/openspec-explore .agents/skills/openspec/references; do
+      fresh
+      wt side x
+      commit_in "$w" one
+      merge_ff "$w"
+      ospec "$w"
+      echo x >"$w/$d/notes.txt"
+      backdate "$w"
+      chmod "$mode" "$w/$d"
+      prune
+      check "(e9) $d with mode $mode: kept" kept "$w"
+      chmod 700 "$w/$d"
+      check "(e9) ... with its file" [ -f "$w/$d/notes.txt" ]
+    done
+  done
+fi
+
 for f in .devenv/state/postgres/PG_VERSION .devenv/profiles/developer/state/postgres/PG_VERSION \
   sub/node_modules/a/f sub/target/f sub/result sub/.devenv.flake.nix .devenv.other \
-  result-data/.dev.vars .claude/skills/openspec-x/.dev.vars; do
+  result-data/.dev.vars .claude/skills/openspec-x/.dev.vars .agents/skills/openspec-x/.dev.vars; do
   fresh
   wt side x
   commit_in "$w" one

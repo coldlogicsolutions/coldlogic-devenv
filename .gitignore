@@ -11,8 +11,9 @@ devenv.local.yaml
 /.claude/worktrees/
 .mcp.json
 .pre-commit-config.yaml
-# The shell generates OpenSpec's Claude Code skills and commands
-# (coldlogic:openspec-files in devenv.nix).
+# The shell generates OpenSpec's Claude Code skills
+# (packages/openspec-files.sh). All of .agents here: this repository keeps
+# nothing else in it.
 /.claude/skills/openspec*
 /.claude/commands/opsx/
 /.agents/
