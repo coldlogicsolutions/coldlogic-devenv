@@ -14,6 +14,11 @@
 #   pr view ...            pr.json, or pr-<n>.json for the n-th view of the
 #                          case when it exists; fails when neither does, or
 #                          when pr-<n>.fail exists
+#   pr create, pr new      prints create.out when it exists; exits with the
+#                          code in create-fail when that exists; copies its
+#                          stdin over create-stdin when that exists
+#   pr merge ...           prints merge.out when it exists; fails when
+#                          merge-fail exists
 #   api orgs/coldlogicsolutions/teams/developer/memberships/<login>
 #                          member-<login>.json; GitHub's 404 when missing
 #   api orgs/coldlogicsolutions/teams/developer
@@ -115,6 +120,21 @@ case "$1 ${2-}" in
       answer "pr-$count.json"
     elif ! answer pr.json; then
       echo "gh: no pull requests found" >&2
+      exit 1
+    fi
+    ;;
+  "pr create" | "pr new")
+    [ ! -e "$STUB_DIR/create-stdin" ] || cat >"$STUB_DIR/create-stdin"
+    [ ! -f "$STUB_DIR/create.out" ] || cat "$STUB_DIR/create.out"
+    if [ -f "$STUB_DIR/create-fail" ]; then
+      echo "gh: pull request create failed" >&2
+      exit "$(cat "$STUB_DIR/create-fail")"
+    fi
+    ;;
+  "pr merge")
+    [ ! -f "$STUB_DIR/merge.out" ] || cat "$STUB_DIR/merge.out"
+    if [ -e "$STUB_DIR/merge-fail" ]; then
+      echo "gh: auto-merge is not allowed for this repository" >&2
       exit 1
     fi
     ;;
@@ -675,6 +695,397 @@ run pr merge --disable-auto 12
 check "(m) --disable-auto: passed straight through" call_is "pr merge --disable-auto 12"
 check "(m) ... with no PR read" never "pr view"
 
+# ----------------------------------------------------------------- create --
+# create_case: gh opens PR 12 as the App and prints its URL; the base
+# branch's rules require an approval that a push dismisses.
+create_case() {
+  fresh
+  echo "$url" >"$case_dir/create.out"
+  pr_json OPEN false app/coldlogic-ai true >"$case_dir/pr.json"
+  echo '[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}}]' >"$case_dir/rules.json"
+}
+# What turns auto-merge on for the PR gh printed, and what a session is told
+# to run when that fails.
+auto_call="pr merge 12 --repo $slug --auto --squash --match-head-commit $head"
+retry="run: gh-app pr merge 12 -R $slug --auto --squash"
+# first_call_is <line>: gh's first call had exactly these arguments.
+first_call_is() {
+  local l
+  IFS= read -r l <"$case_dir/calls" || return 1
+  [ "$l" = "gh $1" ]
+}
+# calls_are <n>: gh was called n times.
+calls_are() { [ "$(wc -l <"$case_dir/calls")" -eq "$1" ]; }
+
+# (v) the PR: the approver asked for a review, then auto-merge turned on
+# through the checks `pr merge --auto` makes, in that order.
+for sub in create new; do
+  create_case
+  run pr "$sub" --title t --body b
+  check "(v) pr $sub: exit 0" exits 0
+  check "(v) ... the approver is asked, before the session's words" first_call_is "pr $sub --reviewer derekjw --title t --body b"
+  check "(v) ... the URL, and only it, on stdout" [ "$out" = "$url" ]
+  check "(v) ... nothing on stderr" [ ! -s "$case_dir/stderr" ]
+  check "(v) ... the new PR was read by its number and repository" called "gh pr view 12 --repo $slug --json"
+  check "(v) ... the rules were read" called "api repos/$slug/rules/branches/main"
+  check "(v) ... auto-merge turned on, squashing, pinned to the head" call_is "$auto_call"
+  check "(v) ... and nothing else called" calls_are 4
+  check "(v) ... as the App" [ "$(<"$case_dir/token")" = stub-token ]
+done
+# What gh says about the merge goes to stderr: stdout stays the URL.
+create_case
+echo "auto-merge enabled" >"$case_dir/merge.out"
+run pr create --title t --body b
+check "(v) gh pr merge's own words: not on stdout" [ "$out" = "$url" ]
+check "(v) ... on stderr" says "auto-merge enabled"
+check "(v) ... exit 0" exits 0
+# gh's stdin is the caller's: a body read from it arrives.
+create_case
+: >"$case_dir/create-stdin"
+run pr create --title t --body-file - <<<"the body"
+check "(v) --body-file -: gh reads the caller's stdin" [ "$(<"$case_dir/create-stdin")" = "the body" ]
+check "(v) ... and auto-merge is on" call_is "$auto_call"
+# The repository comes from the URL gh printed, not from -R or the branch.
+create_case
+slug_kept="$slug"
+url_kept="$url"
+slug=Other-Org/r.x_y
+url="https://github.com/$slug/pull/12"
+echo "$url" >"$case_dir/create.out"
+pr_json OPEN false app/coldlogic-ai true >"$case_dir/pr.json"
+run pr create --title t --body b -R other-org/r.x_y
+check "(v) another repository: exit 0" exits 0
+check "(v) ... read there" called "gh pr view 12 --repo Other-Org/r.x_y --json"
+check "(v) ... auto-merge turned on there" call_is "pr merge 12 --repo Other-Org/r.x_y --auto --squash --match-head-commit $head"
+slug="$slug_kept"
+url="$url_kept"
+# Words with spaces and option-like values reach gh as they were given.
+create_case
+run pr create --title "fix: a b" --body "-d is fine; so is --web"
+check "(v) values with spaces: passed as given" first_call_is "pr create --reviewer derekjw --title fix: a b --body -d is fine; so is --web"
+check "(v) ... auto-merge on" call_is "$auto_call"
+
+# (t) a draft and --web are refused by the arguments alone, in every
+# spelling gh reads, before gh runs.
+for spelling in "--draft" "-d" "--draft=true" "--draft=1" "--draft=t" "--draft=T" "--draft=TRUE" "--draft=True" "-d=true" "-d=1" "-d=" "-fd" "-df" "-dt x" "-fd=True" "-dfr alice" "--draft=false --draft" "--draft=false -d" "-d=false -d" "--title x -d" "-t x --body y --draft" "--title=-x -d" "-t=x -d" "-tx -d" "-R o/r -d" "-Ro/r -d" "-B main -d" "-fd -r alice" "--fill --draft --help" "-d -h" "--dry-run --draft"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(t) pr create $spelling: refused as a draft" refused "opens ready for review, not as a draft"
+  check "(t) pr create $spelling: gh never ran" no_calls
+done
+for spelling in "--web" "-w" "--web=true" "-w=1" "-fw" "-wf" "--web=false -w" "--title x -w" "-w --help"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(t) pr create $spelling: refused as --web" refused "the browser would open the PR as you"
+  check "(t) pr create $spelling: gh never ran" no_calls
+done
+for spelling in "--draft" "-fd" "-w"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr new $spelling
+  check "(t) pr new $spelling: refused" refused "gh-app: refusing pr new $spelling"
+  check "(t) pr new $spelling: gh never ran" no_calls
+done
+create_case
+run pr create --title t -fd
+check "(t) the refusal names the word" refused "gh-app: refusing pr create -fd;"
+# Not a draft, not --web: an option set to false (the last occurrence
+# wins), an option's value in each spelling, and anything after `--`.
+for spelling in "--draft=false" "-d=false" "-d=0" "-d=f" "--draft=F" "--draft=FALSE" "--draft=False" "--draft=no" "--draft --draft=false" "-d -d=false" "-d --draft=0" "-fd=false" "--web=false" "-w=false" "-w -w=0" "--title -d" "--title --draft" "--title=-d" "--title=--draft" "-t -d" "-t-d" "-t=-d" "-ft -d" "-ft-d" "--body -w" "-b --web" "-b-d" "-b=-d" "-F -d" "-H -d" "-B -d" "-a -d" "-l -d" "-m -d" "-p -d" "-T -d" "-R -d" "--assignee -d" "--attach -d" "--base -d" "--body-file -d" "--head -d" "--label -d" "--milestone -d" "--project -d" "--recover -d" "--repo -d" "--template -d" "--assignee=-d" "--fill -- -d" "-- --draft" "--fill -- --web" "-Hd" "-ld" "-Rd/w"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(t) pr create $spelling: not a draft, passed to gh" first_call_is "pr create --reviewer derekjw $spelling"
+  check "(t) pr create $spelling: auto-merge on" call_is "$auto_call"
+  check "(t) pr create $spelling: exit 0" exits 0
+done
+
+# (u) the approver is asked for a review only when no reviewer is given.
+for spelling in "-r alice" "-ralice" "-r=alice" "--reviewer alice" "--reviewer=alice" "-fr alice" "-fralice" "-fr=alice" "--reviewer alice,bob" "-r alice -r bob" "--title t -r o/team" "--reviewer -d" "-r -d" "-r-d" "-r=" "--reviewer= -r alice"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(u) pr create $spelling: a reviewer given, passed as given" first_call_is "pr create $spelling"
+  check "(u) pr create $spelling: no other reviewer" never "derekjw"
+  check "(u) pr create $spelling: auto-merge on" call_is "$auto_call"
+done
+# A value that looks like a reviewer option isn't one, nor is anything
+# after `--`, nor a reviewer option with an empty value.
+for spelling in "--title -r" "-t -r --body x" "--title=-ralice" "-b -ralice" "--body --reviewer=alice" "--body=--reviewer=alice" "-t-ralice" "--label -r" "-l -r" "--fill -- -r alice" "--fill -- --reviewer=alice" "--reviewer=" "--fill" "-f"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(u) pr create $spelling: no reviewer given, the approver is asked" first_call_is "pr create --reviewer derekjw $spelling"
+done
+create_case
+run pr create --title t -r ""
+check "(u) -r with an empty value: the approver is asked" first_call_is "pr create --reviewer derekjw --title t -r "
+create_case
+run pr create --title t --reviewer ""
+check "(u) --reviewer with an empty value: the approver is asked" first_call_is "pr create --reviewer derekjw --title t --reviewer "
+create_case
+GH_APP_APPROVER=alice run pr create --title t --body b
+check "(u) GH_APP_APPROVER names the approver" first_call_is "pr create --reviewer alice --title t --body b"
+create_case
+GH_APP_APPROVER="-d" run pr create --title t --body b
+check "(u) an approver that looks like an option is still one value" first_call_is "pr create --reviewer -d --title t --body b"
+create_case
+GH_APP_APPROVER="" run pr create --title t --body b
+check "(u) an empty GH_APP_APPROVER: the default approver" first_call_is "pr create --reviewer derekjw --title t --body b"
+
+# (w) the PR is open and auto-merge isn't on: the URL on stdout, the reason
+# on stderr, exit 1; and the command to run, unless it would be refused too.
+# created_not_auto <reason>: a read or the merge call failed.
+created_not_auto() {
+  exits 1 && [ "$out" = "$url" ] && says "$1" && says "$url is open, but auto-merge is NOT on, for the reason above" &&
+    says "Don't create it again" && says "$retry"
+}
+# created_refused <reason> <why>: a check refused. Its own reason, then the
+# closing line with why, and no command to run.
+created_refused() {
+  exits 1 && [ "$out" = "$url" ] && says "$1" && refused_line "$2"
+}
+refused_line() {
+  says "gh-app: $url is open, but auto-merge is NOT on: $1. Don't create it again" && not_says "run:" && not_says "gh-app pr merge"
+}
+no_rule="$slug's main rules don't require an approval that a push dismisses"
+create_case
+: >"$case_dir/merge-fail"
+run pr create --title t --body b
+check "(w) GitHub refuses auto-merge: URL, reason, retry, exit 1" created_not_auto "auto-merge is not allowed for this repository"
+check "(w) ... it was tried, pinned to the head" call_is "$auto_call"
+create_case
+echo '[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false}}]' >"$case_dir/rules.json"
+run pr create --title t --body b
+check "(w) rules don't dismiss approvals on push: URL, why, no retry, exit 1" created_refused "gh-app: $no_rule; turn on auto-merge by hand" "$no_rule"
+check "(w) ... no merge call" never "pr merge"
+create_case
+echo '[]' >"$case_dir/rules.json"
+run pr create --title t --body b
+check "(w) no rules at all: URL, why, no retry, exit 1" created_refused "gh-app: $no_rule; turn on auto-merge by hand" "$no_rule"
+check "(w) ... no merge call" never "pr merge"
+create_case
+rm "$case_dir/rules.json"
+run pr create --title t --body b
+check "(w) rules unreadable: URL, retry, exit 1" created_not_auto "gh-app: "
+check "(w) ... no merge call" never "pr merge"
+create_case
+rm "$case_dir/pr.json"
+run pr create --title t --body b
+check "(w) the new PR can't be read: URL, reason, retry, exit 1" created_not_auto "no pull requests found"
+check "(w) ... no rules read, no merge call" eval 'never "api " && never "pr merge"'
+# A draft the reading of the words missed is still caught at the PR.
+create_case
+pr_json OPEN true app/coldlogic-ai true >"$case_dir/pr.json"
+run pr create --title t --body b
+check "(w) the new PR is a draft: URL, why, no retry, exit 1" created_refused "gh-app: $url is a draft" "it is a draft"
+check "(w) ... no merge call" never "pr merge"
+create_case
+pr_json OPEN false derekjw false >"$case_dir/pr.json"
+run pr create --title t --body b
+check "(w) the PR printed isn't the App's: URL, why, no retry, exit 1" created_refused "was opened by derekjw, not the App" "the App didn't open it"
+check "(w) ... no merge call" never "pr merge"
+# A refusal when gh failed after the URL too: exit 1, and still no retry.
+create_case
+echo 3 >"$case_dir/create-fail"
+echo '[]' >"$case_dir/rules.json"
+run pr create --title t --body b
+check "(w) gh fails after the URL and the rules refuse: URL, why, no retry, exit 1" created_refused "$no_rule" "$no_rule"
+# `pr merge` refuses in its own words, with nothing after them.
+# merge_says <line>: exit 1 with exactly that on stderr.
+merge_says() { exits 1 && [ "$(<"$case_dir/stderr")" = "$1" ]; }
+create_case
+echo '[]' >"$case_dir/rules.json"
+run pr merge --auto --squash 12
+check "(w) pr merge, rules: its message alone" merge_says "gh-app: $no_rule; turn on auto-merge by hand"
+create_case
+pr_json OPEN true app/coldlogic-ai true >"$case_dir/pr.json"
+run pr merge --auto --squash 12
+check "(w) pr merge, draft: its message alone" merge_says "gh-app: $url is a draft"
+create_case
+pr_json OPEN false derekjw false >"$case_dir/pr.json"
+run pr merge --auto --squash 12
+check "(w) pr merge, not the App's: its message alone" merge_says "gh-app: $url was opened by derekjw, not the App; only its own PRs merge from a session"
+# gh fails and prints no URL: nothing was created, so its exit code passes
+# through and nothing else is called.
+for gh_code in 1 4; do
+  create_case
+  rm "$case_dir/create.out"
+  echo "$gh_code" >"$case_dir/create-fail"
+  run pr create --title t --body b
+  check "(w) gh fails ($gh_code) with no URL: its exit code" exits "$gh_code"
+  check "(w) ... its message" says "gh: pull request create failed"
+  check "(w) ... nothing on stdout" [ -z "$out" ]
+  check "(w) ... only gh pr create was called" calls_are 1
+  check "(w) ... and no word about auto-merge" not_says "auto-merge"
+done
+# gh fails after creating the PR (it printed the URL): auto-merge is still
+# turned on, and gh's exit code still shows.
+create_case
+echo 3 >"$case_dir/create-fail"
+run pr create --title t --body b
+check "(w) gh fails (3) after printing the URL: its exit code" exits 3
+check "(w) ... the URL on stdout" [ "$out" = "$url" ]
+check "(w) ... auto-merge turned on all the same" call_is "$auto_call"
+check "(w) ... says the PR is open, with auto-merge on" says "$url is open with auto-merge on, but gh pr create failed (exit 3)"
+check "(w) ... and not to create it again" says "Don't create it again"
+create_case
+echo 3 >"$case_dir/create-fail"
+: >"$case_dir/merge-fail"
+run pr create --title t --body b
+check "(w) gh fails after the URL and auto-merge is refused: URL, retry, exit 1" created_not_auto "auto-merge is not allowed for this repository"
+# gh succeeds and stdout isn't one PR URL: no PR is known, nothing merged.
+create_case
+: >"$case_dir/create.out"
+run pr create --title t --body b
+check "(w) gh prints nothing: exit 1" exits 1
+check "(w) ... says no URL was printed" says "printed no pull request URL, so auto-merge was NOT turned on"
+check "(w) ... only gh pr create was called" calls_are 1
+for printed in "https://github.com/o/r/issues/5" "https://example.com/o/r/pull/5" "http://github.com/o/r/pull/5" "$url/files" "https://github.com/o/r/pull/0" "https://github.com/o/r/pull/5x" "https://github.com/o/../pull/5/pull/5" "see $url" "$url and more"; do
+  create_case
+  echo "$printed" >"$case_dir/create.out"
+  run pr create --title t --body b
+  check "(w) gh prints '$printed': exit 1" exits 1
+  check "(w) ... shown as printed" [ "$out" = "$printed" ]
+  check "(w) ... says no URL was printed" says "printed no pull request URL"
+  check "(w) ... only gh pr create was called" calls_are 1
+done
+create_case
+printf 'a warning\n%s\n' "$url" >"$case_dir/create.out"
+run pr create --title t --body b
+check "(w) a line before the URL: not read as the PR, exit 1" exits 1
+check "(w) ... only gh pr create was called" calls_are 1
+create_case
+printf '%s\nhttps://github.com/o/r/pull/9\n' "$url" >"$case_dir/create.out"
+run pr create --title t --body b
+check "(w) two URLs: neither read as the PR, exit 1" exits 1
+check "(w) ... only gh pr create was called" calls_are 1
+# stdout can't be written: the PR is open, so auto-merge is still turned on,
+# or reported, and the URL goes to stderr.
+# run_unwritable <args...>: as run, with stdout closed (unwritable=-) or on
+# the descriptor $unwritable names. SIGPIPE gets its default action, which a
+# parent that ignores it would otherwise pass down.
+unwritable=-
+run_unwritable() {
+  code=0
+  out=""
+  env --default-signal=PIPE STUB_DIR="$case_dir" STUB_SLUG="$slug" HOME="$case_dir/home" \
+    GH_APP_KEY="$key" PATH="$stubs:$outer_path" \
+    "$bash_bin" -o errexit -o nounset -o pipefail "$script" "$@" \
+    2>"$case_dir/stderr" 1>&"$unwritable" || code=$?
+}
+create_case
+run_unwritable pr create --title t --body b
+check "(w) stdout closed: exit 1" exits 1
+check "(w) ... auto-merge turned on all the same" call_is "$auto_call"
+check "(w) ... the URL on stderr" says "couldn't write to stdout; gh pr create printed: $url"
+create_case
+: >"$case_dir/merge-fail"
+run_unwritable pr create --title t --body b
+check "(w) stdout closed and auto-merge refused: exit 1" exits 1
+check "(w) ... not to create it again, and the command to run" says "Don't create it again; once that is fixed, $retry"
+create_case
+echo '[]' >"$case_dir/rules.json"
+run_unwritable pr create --title t --body b
+check "(w) stdout closed and the rules refuse: exit 1" exits 1
+check "(w) ... why, and no retry" refused_line "$no_rule"
+create_case
+echo 3 >"$case_dir/create-fail"
+run_unwritable pr create --title t --body b
+check "(w) stdout closed and gh failed after the URL: gh's exit code" exits 3
+create_case
+echo "Would have created a Pull Request with:" >"$case_dir/create.out"
+run_unwritable pr create --dry-run --title t --body b
+check "(w) stdout closed in a dry run: exit 1" exits 1
+# A pipe whose reader has gone: writing to it raises SIGPIPE.
+create_case
+exec 8> >(:)
+wait "$!"
+unwritable=8
+run_unwritable pr create --title t --body b
+exec 8>&-
+check "(w) stdout's reader gone: exit 1" exits 1
+check "(w) ... auto-merge turned on all the same" call_is "$auto_call"
+check "(w) ... the URL on stderr" says "couldn't write to stdout; gh pr create printed: $url"
+
+# (x) help prints gh's help and creates nothing: gh gets `pr create --help`
+# and none of the session's words, with no key needed and no token.
+for spelling in "--help" "-h" "--title x --help" "--title x --body y -h" "-fh" "-hf" "--help=true" "-h=1" "-R o/r -h" "--help=false --help" "-h -- x"; do
+  for sub in create new; do
+    create_case
+    key="$case_dir/missing.pem"
+    # shellcheck disable=SC2086 # the words are separate arguments
+    run pr "$sub" $spelling
+    check "(x) pr $sub $spelling (help): exit 0" exits 0
+    check "(x) pr $sub $spelling (help): gh gets only its help" first_call_is "pr $sub --help"
+    check "(x) pr $sub $spelling (help): and is called once" calls_are 1
+    check "(x) pr $sub $spelling (help): no token asked for" [ ! -e "$case_dir/token-called" ]
+    check "(x) pr $sub $spelling (help): gh got no App token" [ "$(<"$case_dir/token")" = unset ]
+  done
+done
+# Help as a value, set to false, or after `--` isn't help: the PR is made.
+for spelling in "--title -h --body x" "-t --help -b x" "--title=--help" "-t-h" "--help=false --title x" "-h=false --title x" "--help --help=0" "--fill -- -h" "--fill -- --help"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(x) pr create $spelling (not help): passed to gh as the App" first_call_is "pr create --reviewer derekjw $spelling"
+  check "(x) pr create $spelling (not help): auto-merge on" call_is "$auto_call"
+  check "(x) pr create $spelling (not help): with the App's token" [ "$(<"$case_dir/token")" = stub-token ]
+done
+# A dry run creates nothing: gh's text and exit code, and no auto-merge,
+# even when a line of the text is a PR's URL.
+for spelling in "--dry-run --title t --body b" "--dry-run=true --title t --body b" "--title t --body b --dry-run=1" "--dry-run=false --dry-run -f"; do
+  create_case
+  printf 'Would have created a Pull Request with:\nTitle: t\n%s\n' "$url" >"$case_dir/create.out"
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(x) pr create $spelling (dry run): exit 0" exits 0
+  check "(x) pr create $spelling (dry run): the approver shows in what gh would send" first_call_is "pr create --reviewer derekjw $spelling"
+  check "(x) pr create $spelling (dry run): gh's text on stdout" [ "$out" = "Would have created a Pull Request with:"$'\n'"Title: t"$'\n'"$url" ]
+  check "(x) pr create $spelling (dry run): nothing on stderr" [ ! -s "$case_dir/stderr" ]
+  check "(x) pr create $spelling (dry run): only gh pr create was called" calls_are 1
+done
+create_case
+echo "Would have created a Pull Request with:" >"$case_dir/create.out"
+echo 2 >"$case_dir/create-fail"
+run pr create --dry-run --title t --body b
+check "(x) a dry run that fails: gh's exit code" exits 2
+check "(x) ... only gh pr create was called" calls_are 1
+# A dry run set to false, or as a value, is a real create.
+for spelling in "--dry-run=false --title t --body b" "--dry-run --dry-run=0 -f" "--title --dry-run --body b"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run pr create $spelling
+  check "(x) pr create $spelling (no dry run): auto-merge on" call_is "$auto_call"
+done
+# Read as a dry run, and gh opened a PR all the same: all of stdout is its
+# URL, so auto-merge is still turned on.
+create_case
+run pr create --dry-run --title t --body b
+check "(x) a dry run that printed only a PR URL: auto-merge on" call_is "$auto_call"
+
+# (y) the key and the token: a create needs them, its refusals don't.
+for missing in key token; do
+  create_case
+  if [ "$missing" = key ]; then key="$case_dir/missing.pem"; else : >"$case_dir/token-fail"; fi
+  run pr create --title t --body b
+  check "(y) pr create, no $missing: exit 1" exits 1
+  check "(y) ... gh never ran, so no PR as anyone else" no_calls
+  check "(y) ... nothing on stdout" [ -z "$out" ]
+  for spelling in "--draft" "-fd" "--web" "-t x -w"; do
+    create_case
+    if [ "$missing" = key ]; then key="$case_dir/missing.pem"; else : >"$case_dir/token-fail"; fi
+    # shellcheck disable=SC2086 # the words are separate arguments
+    run pr create $spelling
+    check "(y) pr create $spelling, no $missing: refused" refused "gh-app: refusing pr create"
+    check "(y) ... not for the $missing" eval '! says "private key not found" && ! says "stub failure"'
+    check "(y) ... gh never ran" no_calls
+    check "(y) ... no token asked for" [ ! -e "$case_dir/token-called" ]
+  done
+done
+
 # ------------------------------------------------------------ everything else --
 fresh
 run issue view 5 --json title
@@ -682,6 +1093,14 @@ check "(p) another command: exit 0" exits 0
 check "(p) ... passed to gh as given" call_is "issue view 5 --json title"
 check "(p) ... as the App" [ "$(<"$case_dir/token")" = stub-token ]
 check "(p) ... and only that" [ "$(wc -l <"$case_dir/calls")" -eq 1 ]
+# Only `pr create` and `pr new` get the reviewer and auto-merge.
+for other in "issue create --title t --body b" "pr comment 12 --body b" "pr edit 12 --title t" "repo create x"; do
+  create_case
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run $other
+  check "(p) $other: passed to gh as given" first_call_is "$other"
+  check "(p) $other: and only that" calls_are 1
+done
 
 fresh
 key="$case_dir/missing.pem"
@@ -698,7 +1117,7 @@ check "(q) ... gh never ran" no_calls
 
 # (r) an option before the command or subcommand would hide it from the
 # checks: refused. Help passes through.
-for spelling in "pr -R o/r review 12 --approve" "pr --repo=o/r approve 12" "pr -R o/r merge 12 --squash" "-R o/r pr review 12 --approve" "--repo o/r issue view 5"; do
+for spelling in "pr -R o/r review 12 --approve" "pr --repo=o/r approve 12" "pr -R o/r merge 12 --squash" "pr -R o/r create --draft" "pr --repo=o/r new -d" "-R o/r pr review 12 --approve" "--repo o/r issue view 5"; do
   fresh
   # shellcheck disable=SC2086 # the words are separate arguments
   run $spelling
@@ -710,6 +1129,61 @@ for spelling in "pr --help" "pr -h" "--help" "--version"; do
   # shellcheck disable=SC2086 # the words are separate arguments
   run $spelling
   check "(r) $spelling: passed to gh" call_is "$spelling"
+done
+
+# (z) a help or version option with words after it, or an empty word, where
+# the command or `pr`'s subcommand goes: gh would still find the subcommand
+# behind it. Refused before gh runs, needing no key.
+# hidden <text> <args...>: refused with the text, with the key and without.
+hidden() {
+  local text="$1" with
+  shift
+  for with in "with the key" "no key"; do
+    create_case
+    if [ "$with" = "no key" ]; then key="$case_dir/missing.pem"; fi
+    run "$@"
+    check "(z) ${*@Q}, $with: refused" refused "$text"
+    check "(z) ... gh never ran" no_calls
+    check "(z) ... no token asked for" [ ! -e "$case_dir/token-called" ]
+  done
+}
+for opt in -h --help --version; do
+  text="refusing words after $opt before the subcommand"
+  hidden "$text" "$opt" pr merge 12 --admin --help=false
+  hidden "$text" "$opt" pr create --draft --help=false
+  hidden "$text" "$opt" pr new -d --help=false
+  hidden "$text" "$opt" pr review 12 --approve --help=false
+  hidden "$text" "$opt" pr
+  hidden "$text" "$opt" ""
+  hidden "$text" pr "$opt" merge 12 --admin --help=false
+  hidden "$text" pr "$opt" create --draft --help=false
+  hidden "$text" pr "$opt" new -d --help=false
+  hidden "$text" pr "$opt" review 12 --approve --help=false
+  hidden "$text" pr "$opt" --help=false
+  hidden "$text" pr "$opt" ""
+done
+text="refusing an empty word where the command or subcommand goes"
+hidden "$text" ""
+hidden "$text" "" pr merge --admin
+hidden "$text" "" pr create --draft
+hidden "$text" "" pr new -d
+hidden "$text" "" pr review --approve
+hidden "$text" "" issue view 5
+hidden "$text" "" "" pr merge --admin
+hidden "$text" pr ""
+hidden "$text" pr "" merge --admin
+hidden "$text" pr "" create
+hidden "$text" pr "" create --draft
+hidden "$text" pr "" new -d
+hidden "$text" pr "" review --approve
+hidden "$text" pr "" --help
+# Alone, or as the last word, they pass; so do no words at all.
+for spelling in "-h" "--help" "--version" "pr -h" "pr --help" "pr --version" "pr" "" "issue --help" "issue view 5 --help" "pr view 12 -h"; do
+  fresh
+  # shellcheck disable=SC2086 # the words are separate arguments
+  run $spelling
+  check "(z) '$spelling': exit 0" exits 0
+  check "(z) '$spelling': passed to gh as given" first_call_is "$spelling"
 done
 
 # (s) refusals by the arguments alone need no key and mint no token.

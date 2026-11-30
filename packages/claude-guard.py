@@ -1636,12 +1636,13 @@ def forbidden_from(head, args, runs=True):
     if head == "gh-app":
         # The App's approval counts toward the ruleset's one required
         # approval, so it approves only through `gh-app pr approve`, and
-        # merges only through `gh-app pr merge`: each wrapper checks the PR
-        # first (approve: open, not a draft, a developer team member's, the
-        # App's own review on its head; merge: the App's own, not a draft,
-        # the ruleset, the head it was asked to merge). `pr review --approve`
-        # and the API would skip that. Neither wrapper command is denied
-        # here: the rules decide.
+        # merges only through `gh-app pr merge`, or through the auto-merge
+        # `gh-app pr create` turns on for the PR it opens: each wrapper
+        # checks the PR first (approve: open, not a draft, a developer team
+        # member's, the App's own review on its head; merge and create:
+        # the App's own, not a draft, the ruleset, the head it read).
+        # `pr review --approve` and the API would skip that. No wrapper
+        # command is denied here: the rules decide.
         lowered = [a.lower() for a in args]
         sub = gh_subcommand(args)
         if sub and sub[0] == "alias":
