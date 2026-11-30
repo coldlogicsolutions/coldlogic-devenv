@@ -66,7 +66,7 @@ Tested by: `claude-guard-test.py`, `gh` cases.
 - **THEN** the guard leaves the call to Claude Code's rules
 
 ### Requirement: The App merges and approves only through its wrapper commands
-The guard SHALL deny `gh-app pr review --approve`, its words read as gh's flag parser reads them so that an option's value doesn't approve, `gh-app alias`, and `gh-app api` calls that merge, enable auto-merge, approve or create a review. It SHALL leave `gh-app pr merge` and `gh-app pr approve` to the rules, since each wrapper checks the PR first.
+The guard SHALL deny `gh-app pr review --approve`, its words read as gh's flag parser reads them so that an option's value doesn't approve, `gh-app alias`, and `gh-app api` calls that merge, enable auto-merge, approve or create a review. It SHALL leave `gh-app pr merge`, `gh-app pr approve` and `gh-app pr create`, which turns on auto-merge for the PR it opens, to the rules, since each wrapper checks the PR first.
 
 Tested by: `claude-guard-test.py`, `gh-app` cases.
 
@@ -76,6 +76,10 @@ Tested by: `claude-guard-test.py`, `gh-app` cases.
 
 #### Scenario: Merge through the wrapper
 - **WHEN** a session runs `gh-app pr merge --auto --squash 12`
+- **THEN** the guard doesn't deny it
+
+#### Scenario: Auto-merge through pr create
+- **WHEN** a session runs `gh-app pr create --title x --body y`, which opens the PR and turns on its auto-merge
 - **THEN** the guard doesn't deny it
 
 #### Scenario: Approval through the wrapper
