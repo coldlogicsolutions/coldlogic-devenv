@@ -3,6 +3,7 @@
 #
 # Example:
 #   gh-app issue create --title "foo"
+#   gh-app pr create --title "fix: foo" --body-file "$TMPDIR/body.md"
 #   gh-app pr comment 123 --body "approved"
 #   gh-app pr merge 123 --squash
 #   gh-app pr merge 123 --auto --squash
@@ -21,6 +22,19 @@
 # author and draft checks, and pinning the head commit, still apply.
 # `--disable-auto` merges nothing and is passed through.
 #
+# `gh-app pr create` (and gh's alias, `pr new`) opens a PR the way a
+# session's PR must be opened. It asks the approver for a review unless a
+# reviewer is given, refuses a draft (`--draft`, `-d`) and `--web`, and then
+# turns on squash auto-merge for the new PR, through the same checks as
+# `pr merge --auto`. It reads the PR from the URL gh prints, so gh's stdout
+# is captured and gh asks nothing: give `--title` and a body (`--body`,
+# `--body-file`) or `--fill`. The URL is all it prints on stdout. When the PR
+# is created and auto-merge can't be turned on, it says why on stderr and
+# exits non-zero, with the command to run when a read or the merge call
+# failed (a refusal would only be repeated): the PR stands and must not be
+# created again. `--help` prints gh's help. With `--dry-run`
+# gh creates nothing, so there is nothing to auto-merge.
+#
 # `gh-app pr approve <number> [-R owner/repo]` is the only way the App
 # approves, and it is not a gh command: nothing of it reaches `gh pr`. It
 # approves a developer's PR the App has reviewed, and refuses unless the PR
@@ -33,8 +47,9 @@
 # approves its own PRs, so with the ruleset's one required approval a
 # developer's PR needs the App and the App's needs a developer.
 # `gh-app pr review --approve` is refused: it would skip all of this. So is
-# an option before the command or subcommand (`gh-app pr -R o/r review`),
-# which would hide the subcommand from these checks.
+# an option before the command or subcommand (`gh-app pr -R o/r review`), an
+# empty word there, and anything after a help or version option there
+# (`gh-app pr --help merge`): each would hide the subcommand from these checks.
 #
 # If the App's private key is not present, this exits with a clear error
 # message on stderr.
@@ -43,12 +58,28 @@
 
 # gh takes options before the command or subcommand too (`gh pr -R o/r
 # review 12 --approve`), where the checks below wouldn't see the
-# subcommand, so they go after it. Help and the version change nothing.
-for arg in "${1:-}" "${2:-}"; do
-  if [[ "$arg" == -* && "$arg" != -h && "$arg" != --help && "$arg" != --version ]]; then
-    echo "gh-app: refusing $arg before the subcommand; put options after it (gh-app pr <subcommand> <number> -R owner/repo)" >&2
-    exit 1
-  fi
+# subcommand, so they go after it. Help and the version pass only as the
+# last word: a later `--help=false` turns help off, and gh then runs the
+# command after it. gh skips an empty word and reads the next as the command.
+place=0
+for arg in "${@:1:2}"; do
+  place=$((place + 1))
+  case "$arg" in
+    "")
+      echo "gh-app: refusing an empty word where the command or subcommand goes" >&2
+      exit 1
+      ;;
+    -h | --help | --version)
+      if (($# > place)); then
+        echo "gh-app: refusing words after $arg before the subcommand; for a command's help, put $arg last" >&2
+        exit 1
+      fi
+      ;;
+    -*)
+      echo "gh-app: refusing $arg before the subcommand; put options after it (gh-app pr <subcommand> <number> -R owner/repo)" >&2
+      exit 1
+      ;;
+  esac
   [[ "$arg" == pr ]] || break
 done
 
@@ -156,6 +187,123 @@ if [[ "${1:-}" == pr && "${2:-}" == review ]]; then
     # no key or token.
     help) exec gh "$@" ;;
   esac
+fi
+
+# create_words <args...>: reads gh's `pr create` words as gh's flag parser
+# (pflag) reads them, and sets what they ask for:
+#
+#   create_draft, create_web, create_help, create_dry
+#       the word that turned the option on, or empty. As in pflag the last
+#       occurrence wins, so `--draft --draft=false` is no draft, and only a
+#       value pflag reads as true turns one on (`-d=1`, `--web=true`).
+#   create_reviewer
+#       1 when a reviewer is given with a value that isn't empty.
+#
+# `--` ends the options. A value-taking option's value is skipped, in each
+# spelling (`--title -d`, `--title=-d`, `-t -d`, `-t-d`, `-t=-d`), so a
+# title of `-d` is no draft and a body of `-r x` no reviewer. In a cluster
+# the letters are read in turn: a boolean one (`d`, `e`, `f`, `h`, `w`) is
+# on, unless `=` and a value follow it, and then that value is its own and
+# ends the cluster (`-fd=false`); a value-taking one takes the rest of the
+# word, past an `=`, or the next word when nothing is left (`-fr x`,
+# `-rx`, `-r=x`). A letter gh doesn't know ends the reading: gh refuses the
+# whole call.
+create_words() {
+  local args=("$@") i j a c rest value set_to
+  create_draft=""
+  create_web=""
+  create_help=""
+  create_dry=""
+  create_reviewer=""
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    a="${args[i]}"
+    case "$a" in
+      --) break ;;
+      --draft) create_draft="$a" ;;
+      --web) create_web="$a" ;;
+      --help) create_help="$a" ;;
+      --dry-run) create_dry="$a" ;;
+      --draft=* | --web=* | --help=* | --dry-run=*)
+        set_to=""
+        if pflag_true "${a#*=}"; then set_to="$a"; fi
+        case "${a%%=*}" in
+          --draft) create_draft="$set_to" ;;
+          --web) create_web="$set_to" ;;
+          --help) create_help="$set_to" ;;
+          --dry-run) create_dry="$set_to" ;;
+        esac
+        ;;
+      --reviewer=*)
+        if [[ -n "${a#*=}" ]]; then create_reviewer=1; fi
+        ;;
+      --reviewer)
+        if [[ -n "${args[i + 1]:-}" ]]; then create_reviewer=1; fi
+        i=$((i + 1))
+        ;;
+      # The other options that take a value, so it isn't read as an option.
+      --assignee | --attach | --base | --body | --body-file | --head | --label | --milestone | --project | --recover | --repo | --template | --title)
+        i=$((i + 1))
+        ;;
+      --*) ;;
+      -?*)
+        for ((j = 1; j < ${#a}; j++)); do
+          c="${a:j:1}"
+          rest="${a:j+1}"
+          case "$c" in
+            d | e | f | h | w)
+              set_to="$a"
+              # pflag takes `=value` only when a value follows the `=`.
+              if [[ "$rest" == =?* ]] && ! pflag_true "${rest#=}"; then set_to=""; fi
+              case "$c" in
+                d) create_draft="$set_to" ;;
+                h) create_help="$set_to" ;;
+                w) create_web="$set_to" ;;
+              esac
+              if [[ "$rest" == =?* ]]; then break; fi
+              ;;
+            r)
+              if [[ "$rest" == =?* ]]; then
+                value="${rest#=}"
+              elif [[ -n "$rest" ]]; then
+                value="$rest"
+              else
+                value="${args[i + 1]:-}"
+                i=$((i + 1))
+              fi
+              if [[ -n "$value" ]]; then create_reviewer=1; fi
+              break
+              ;;
+            a | B | b | F | H | l | m | p | R | T | t)
+              if [[ -z "$rest" ]]; then i=$((i + 1)); fi
+              break
+              ;;
+            *) break ;;
+          esac
+        done
+        ;;
+    esac
+  done
+}
+
+if [[ "${1:-}" == pr && ("${2:-}" == create || "${2:-}" == new) ]]; then
+  create_words "${@:3}"
+  # A session's PR is ready for review when it opens: auto-merge can't be
+  # turned on for a draft.
+  if [[ -n "$create_draft" ]]; then
+    echo "gh-app: refusing pr $2 $create_draft; a session's PR opens ready for review, not as a draft" >&2
+    exit 1
+  fi
+  # The browser would open the PR as whoever is signed in there, and gh
+  # would print no URL to turn auto-merge on for.
+  if [[ -n "$create_web" ]]; then
+    echo "gh-app: refusing pr $2 $create_web; the browser would open the PR as you, not the App, with no reviewer and no auto-merge" >&2
+    exit 1
+  fi
+  # Help only. gh gets these words and no others, never the session's: it
+  # runs here with no App token, so nothing the session wrote may reach it.
+  if [[ -n "$create_help" ]]; then
+    exec gh pr "$2" --help
+  fi
 fi
 
 if [[ "${1:-}" == pr && "${2:-}" == approve ]]; then
@@ -397,6 +545,106 @@ if [[ "${1:-}" == pr && "${2:-}" == approve ]]; then
   exit 0
 fi
 
+# The checks a merge and an auto-merge share. Each returns 1 with the reason
+# on stderr, and never exits, so `pr create` can still say what to do with
+# the PR it has just opened. A refusal, unlike a read that failed, also sets
+# `refusal` to why: running the same command again would be refused again.
+
+# own_ready_pr <gh pr view arguments...>: reads the PR and sets url, head,
+# base and slug. Refuses a PR the App didn't open, and a draft.
+own_ready_pr() {
+  local pr author draft
+  if ! pr="$(gh pr view "$@" --json url,author,isDraft,headRefOid,baseRefName \
+    --jq '[.url, .author.login, (.isDraft|tostring), .headRefOid, .baseRefName] | @tsv')"; then
+    return 1
+  fi
+  IFS=$'\t' read -r url author draft head base <<<"$pr"
+  if [[ "$author" != "app/coldlogic-ai" ]]; then
+    echo "gh-app: $url was opened by $author, not the App; only its own PRs merge from a session" >&2
+    refusal="the App didn't open it"
+    return 1
+  fi
+  if [[ "$draft" == true ]]; then
+    echo "gh-app: $url is a draft" >&2
+    refusal="it is a draft"
+    return 1
+  fi
+  slug="${url#https://github.com/}"
+  slug="${slug%/pull/*}"
+}
+
+# approval_rule: GitHub holds an auto-merge until the ruleset's approval is
+# in, so $slug's rules for $base must ask for one, and dismiss it on a push.
+# Fails closed. gh merges at once, auto-merge or not, a PR that nothing
+# blocks, so this comes before every `gh pr merge --auto`.
+approval_rule() {
+  local required
+  if ! required="$(gh api "repos/$slug/rules/branches/$base" --jq '[.[] | select(.type == "pull_request") | .parameters | select(.required_approving_review_count >= 1 and .dismiss_stale_reviews_on_push)] | length')"; then
+    return 1
+  fi
+  if [[ ! "$required" =~ ^[1-9][0-9]*$ ]]; then
+    echo "gh-app: $slug's $base rules don't require an approval that a push dismisses; turn on auto-merge by hand" >&2
+    refusal="$slug's $base rules don't require an approval that a push dismisses"
+    return 1
+  fi
+}
+
+if [[ "${1:-}" == pr && ("${2:-}" == create || "${2:-}" == new) ]]; then
+  approver="${GH_APP_APPROVER:-derekjw}"
+  # Before the session's words, so a `--` among them can't make it an
+  # argument. The name is a word of its own, so it is only ever a value.
+  reviewer=()
+  if [[ -z "$create_reviewer" ]]; then
+    reviewer=(--reviewer "$approver")
+  fi
+  # gh prints the new PR's URL on stdout, and only that: captured, it tells
+  # which PR to turn auto-merge on for, whatever -R, GH_REPO or the branch
+  # said. With stdout not a terminal gh asks nothing. Its stdin and stderr
+  # are the caller's.
+  code=0
+  created="$(gh pr "$2" "${reviewer[@]}" "${@:3}")" || code=$?
+  # result is the exit code when nothing below fails. The PR may be open, so
+  # an unwritable stdout fails the command without ending it: in a subshell,
+  # SIGPIPE (a reader that has gone) ends only the subshell.
+  result="$code"
+  if [[ -n "$created" ]] && ! (printf '%s\n' "$created"); then
+    echo "gh-app: couldn't write to stdout; gh pr $2 printed: $created" >&2
+    if ((result == 0)); then result=1; fi
+  fi
+  # All of stdout must be one PR URL: a dry run's text, or anything else,
+  # names no PR, even with a URL on a line of it.
+  if [[ ! "$created" =~ ^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]*)$ ]]; then
+    # gh failed and created nothing: its own message and exit code. A dry
+    # run creates nothing either.
+    if ((code != 0)) || [[ -n "$create_dry" ]]; then
+      exit "$result"
+    fi
+    echo "gh-app: gh pr $2 printed no pull request URL, so auto-merge was NOT turned on; if a PR was opened, run gh-app pr merge <number> --auto --squash for it" >&2
+    exit 1
+  fi
+  slug="${BASH_REMATCH[1]}"
+  number="${BASH_REMATCH[2]}"
+  retry="gh-app pr merge $number -R $slug --auto --squash"
+  # The same checks, in the same order, as `pr merge --auto`, and the head
+  # pinned. gh's words about the merge go to stderr: stdout is the URL.
+  refusal=""
+  if ! own_ready_pr "$number" --repo "$slug" || ! approval_rule ||
+    ! gh pr merge "$number" --repo "$slug" --auto --squash --match-head-commit "$head" >&2; then
+    if [[ -n "$refusal" ]]; then
+      echo "gh-app: $created is open, but auto-merge is NOT on: $refusal. Don't create it again" >&2
+      exit 1
+    fi
+    echo "gh-app: $created is open, but auto-merge is NOT on, for the reason above. Don't create it again; once that is fixed, run: $retry" >&2
+    exit 1
+  fi
+  # gh failed after creating the PR (a reviewer it couldn't ask, a file it
+  # couldn't attach): auto-merge is on, and gh's failure still shows.
+  if ((code != 0)); then
+    echo "gh-app: $created is open with auto-merge on, but gh pr $2 failed (exit $code), for the reason it gave above. Don't create it again" >&2
+  fi
+  exit "$result"
+fi
+
 if [[ "${1:-}" == pr && "${2:-}" == merge ]]; then
   approver="${GH_APP_APPROVER:-derekjw}"
   selector=()
@@ -434,31 +682,9 @@ if [[ "${1:-}" == pr && "${2:-}" == merge ]]; then
   if ((disable && !auto)); then
     exec gh "$@"
   fi
-  if ! pr="$(gh pr view "${selector[@]}" "${repo[@]}" --json url,author,isDraft,headRefOid,baseRefName \
-    --jq '[.url, .author.login, (.isDraft|tostring), .headRefOid, .baseRefName] | @tsv')"; then
-    exit 1
-  fi
-  IFS=$'\t' read -r url author draft head base <<<"$pr"
-  if [[ "$author" != "app/coldlogic-ai" ]]; then
-    echo "gh-app: $url was opened by $author, not the App; only its own PRs merge from a session" >&2
-    exit 1
-  fi
-  if [[ "$draft" == true ]]; then
-    echo "gh-app: $url is a draft" >&2
-    exit 1
-  fi
-  slug="${url#https://github.com/}"
-  slug="${slug%/pull/*}"
+  own_ready_pr "${selector[@]}" "${repo[@]}" || exit 1
   if ((auto)); then
-    # GitHub holds an auto-merge until the ruleset's approval is in, so the
-    # ruleset must ask for one. Fails closed.
-    if ! required="$(gh api "repos/$slug/rules/branches/$base" --jq '[.[] | select(.type == "pull_request") | .parameters | select(.required_approving_review_count >= 1 and .dismiss_stale_reviews_on_push)] | length')"; then
-      exit 1
-    fi
-    if [[ ! "$required" =~ ^[1-9][0-9]*$ ]]; then
-      echo "gh-app: $slug's $base rules don't require an approval that a push dismisses; turn on auto-merge by hand" >&2
-      exit 1
-    fi
+    approval_rule || exit 1
   else
     # The approver's last review that decides anything, on the head commit.
     api="repos/$slug/pulls/${url##*/pull/}/reviews"

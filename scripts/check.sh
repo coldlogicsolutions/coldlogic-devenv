@@ -10,7 +10,8 @@
 # Its tools (python3, nixfmt, shellcheck, openspec) come from the nixpkgs
 # revision devenv.lock pins (scripts/check-tools.nix), not from PATH. The
 # adoption test's tools come from the same revision through
-# scripts/adopt-test.nix.
+# scripts/adopt-test.nix, and the layout test's through
+# scripts/openspec-layout-test.nix.
 #
 # No `set -e`: a failing check must not stop the ones after it.
 set -uo pipefail
@@ -102,6 +103,12 @@ shell_scripts_lint() {
 # (scripts/adopt-test.nix).
 adopt_output_formatted() {
   nix build --impure --no-link -L -f scripts/adopt-test.nix
+}
+
+# Runs the pinned openspec's `openspec init` in the build sandbox and checks
+# the layout it writes (scripts/openspec-layout-test.nix).
+openspec_layout() {
+  nix build --impure --no-link -L -f scripts/openspec-layout-test.nix
 }
 
 # Builds a fixture's shell on one profile, with the module's lock, as the
@@ -223,11 +230,12 @@ with_tools "nixfmt" nix_files_formatted
 with_tools "shellcheck" shell_scripts_lint
 with_tools "openspec validate" openspec validate --all --strict
 step "adopt: nixfmt" adopt_output_formatted
+step "openspec layout" openspec_layout
 
 # Builds this repository's shell, which builds every module package and so
 # runs claude-guard's, gh-app's, session-relink's, prune-worktrees',
 # claude-wrapper's, session-shell's, devenv-wrapper's, session-env's,
-# memory-recall's and memory-migrate's build-time tests, and
+# openspec-files', memory-recall's and memory-migrate's build-time tests, and
 # evaluates the memory settings' self-check (memorySettingsCases) with nothing
 # configured.
 step "build: shell" devenv build shell
