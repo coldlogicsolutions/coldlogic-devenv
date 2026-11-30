@@ -81,6 +81,26 @@ err_lacks() { ! err_has "$1"; }
 # one_line: exit 0, nothing on stdout, one line on stderr.
 one_line() { [ "$code" = 0 ] && [ -z "$out" ] && [ -n "$err" ] && [ "$(printf '%s\n' "$err" | wc -l)" -eq 1 ]; }
 
+# --- in-session -----------------------------------------------------------
+
+fresh
+run COLDLOGIC_DEVENV_SESSION=1 -- in-session
+check "(is1) the wrapper's marker alone: exit 0" exits 0
+check "(is1) ... and silent" silent
+run CLAUDECODE=1 -- in-session
+check "(is2) CLAUDECODE alone: exit 0" exits 0
+check "(is2) ... and silent" silent
+run -- in-session
+check "(is3) neither: exit 1" exits 1
+check "(is3) ... and silent" silent
+run COLDLOGIC_DEVENV_SESSION= CLAUDECODE= -- in-session
+check "(is4) both set but empty: exit 1" exits 1
+check "(is4) ... and silent" silent
+run COLDLOGIC_DEVENV_SESSION=1 -- in-session x
+check "(is5) an argument: exit 2" exits 2
+run -- in-session x
+check "(is5) ... outside a session too" exits 2
+
 # --- own-checkout ---------------------------------------------------------
 
 fresh

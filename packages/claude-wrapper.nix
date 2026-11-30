@@ -6,9 +6,10 @@
 # shell.
 #
 # No runtimeInputs: writeShellApplication exports them onto PATH, and every
-# session the wrapper starts would inherit that PATH. git, mktemp and rm are
-# named by their store paths instead. No nix devenv either: the refresh must use the
-# developer's own, the one that made the shell, with its evaluation cache.
+# session the wrapper starts would inherit that PATH. git, mktemp, rm, mkdir
+# and chmod are named by their store paths instead. No nix devenv either: the
+# refresh must use the developer's own, the one that made the shell, with its
+# evaluation cache.
 #
 # settingsPath: the module's `claude.code.settingsPath`, relative to the
 # checkout, which the wrapper checks after a failed refresh.
@@ -38,6 +39,9 @@ let
       git_bin=${pkgs.git}/bin/git
       mktemp_bin=${pkgs.coreutils}/bin/mktemp
       rm_bin=${pkgs.coreutils}/bin/rm
+      mkdir_bin=${pkgs.coreutils}/bin/mkdir
+      chmod_bin=${pkgs.coreutils}/bin/chmod
+      runtime_base=${pkgs.lib.escapeShellArg (import ./runtime-base.nix)}
       settings_path=${pkgs.lib.escapeShellArg settingsPath}
     ''
     + builtins.readFile ./claude-wrapper.sh;

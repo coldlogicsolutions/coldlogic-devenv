@@ -14,7 +14,7 @@
 set -eu
 
 # Also run by hand inside a session, which sets these.
-unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION COLDLOGIC_DEVENV_SESSION COLDLOGIC_WRAPPERS_RUN COLDLOGIC_START_WITHOUT_SETTINGS DEVENV_ROOT DEVENV_DOTFILE DEVENV_STATE DEVENV_PROFILE DEVENV_RUNTIME git_bin mktemp_bin rm_bin settings_path
+unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION COLDLOGIC_DEVENV_SESSION COLDLOGIC_WRAPPERS_RUN COLDLOGIC_START_WITHOUT_SETTINGS DEVENV_ROOT DEVENV_DOTFILE DEVENV_STATE DEVENV_PROFILE DEVENV_RUNTIME git_bin mktemp_bin rm_bin mkdir_bin chmod_bin runtime_base settings_path
 
 script="$(cd "$(dirname "${1:?usage: claude-wrapper-test.sh <claude-wrapper.sh>}")" && pwd)/$(basename "$1")"
 root="$(mktemp -d)"
@@ -660,6 +660,80 @@ extra=(COLDLOGIC_WRAPPERS_RUN="$case_dir/wrap/bin/claude" COLDLOGIC_DEVENV_SESSI
 run
 check "(x) from a session: claude ran once" runs claude 1
 check "(x) ... and no devenv" absent devenv
+
+# (z) the base of a session's runtime dirs, made before a session starts. Not
+# the module's value (runtime-base.nix), so a script that spells it out fails.
+# -O has no case: the build has one user.
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+with_base() {
+  fresh
+  base="$case_dir/home/scratch/base/run"
+  base_vars=("HOME=$case_dir/home" runtime_base=scratch/base/run "mkdir_bin=$(command -v mkdir)" "chmod_bin=$(command -v chmod)")
+  extra=("${base_vars[@]}")
+  # The stand-in devenv records whether the base is there when it runs.
+  write_exe "$case_dir/stubs/devenv" '
+echo ran >>"$STUB_LOG/devenv"
+if [ -d "$HOME/$runtime_base" ]; then echo base >>"$STUB_LOG/devenv"; fi
+exit "${STUB_DEVENV_EXIT:-0}"'
+}
+with_base
+run
+check "(z) missing base: made, mode 700" [ "$(mode_of "$base")" = 700 ]
+check "(z) ... before the refresh" has devenv base
+check "(z) ... claude ran" runs claude 1
+check "(z) ... stdout is only claude's" [ "$out" = claude-stdout ]
+check "(z) ... nothing on stderr" empty_file stderr
+chmod 755 "$base"
+run
+check "(z) base with mode 755: set to 700" [ "$(mode_of "$base")" = 700 ]
+
+# Where nothing is refreshed, nothing is made.
+for v in COLDLOGIC_DEVENV_SESSION CLAUDE_CODE_CHILD_SESSION; do
+  with_base
+  extra+=("$v=1")
+  run
+  check "(z2) inside a session ($v): no base" [ ! -e "$base" ]
+done
+with_base
+run mcp
+check "(z2) a command that starts no session: no base" [ ! -e "$base" ]
+with_base
+git_top=""
+run
+check "(z2) not in a devenv project: no base" [ ! -e "$base" ]
+for v in HOME= runtime_base=; do
+  with_base
+  extra+=("$v")
+  run
+  check "(z2) $v: no base" [ ! -e "$base" ]
+  check "(z2) ... claude ran" runs claude 1
+done
+
+# What it doesn't use, it leaves alone, and says nothing.
+with_base
+mkdir -p "$(dirname "$base")"
+mkdir -m 755 "$case_dir/elsewhere"
+ln -s "$case_dir/elsewhere" "$base"
+run
+check "(z3) base is a link: the target's mode is untouched" [ "$(mode_of "$case_dir/elsewhere")" = 755 ]
+check "(z3) ... claude ran" runs claude 1
+check "(z3) ... nothing on stderr" empty_file stderr
+with_base
+mkdir -p "$(dirname "$base")"
+echo kept >"$base"
+run
+check "(z3) base is a file: kept" [ "$(<"$base")" = kept ]
+check "(z3) ... claude ran" runs claude 1
+for state in missing present; do
+  with_base
+  [ "$state" = missing ] || mkdir -p "$base"
+  write_exe "$case_dir/fail" 'echo noise; echo noise >&2; exit 1'
+  extra+=("mkdir_bin=$case_dir/fail" "chmod_bin=$case_dir/fail")
+  run
+  check "(z4) mkdir and chmod fail, base $state: claude ran" runs claude 1
+  check "(z4) ... stdout is only claude's" [ "$out" = claude-stdout ]
+  check "(z4) ... nothing on stderr" empty_file stderr
+done
 
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

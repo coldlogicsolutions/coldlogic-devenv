@@ -8,6 +8,8 @@ let
   claude-guard = import ./packages/claude-guard.nix { inherit pkgs; };
   session-relink = import ./packages/session-relink.nix { inherit pkgs; };
   session-shell = import ./packages/session-shell.nix { inherit pkgs; };
+  devenv-wrapper = import ./packages/devenv-wrapper.nix { inherit pkgs session-shell; };
+  session-env = import ./packages/session-env.nix { inherit pkgs devenv-wrapper; };
   openspec-files = import ./packages/openspec-files.nix { inherit pkgs session-shell; };
   memory-recall = import ./packages/memory-recall.nix { inherit pkgs; };
   memory-migrate = import ./packages/memory-migrate.nix { inherit pkgs; };
@@ -145,6 +147,23 @@ in
   # Every shell substitutes from the cache this repository's
   # dispatch-updates workflow pushes the profiles' shells to.
   cachix.pull = [ "coldlogic" ];
+
+  # Every profile's shell puts the session's own XDG_RUNTIME_DIR back, so only
+  # devenv, the shell's tasks and the fragments below see the `devenv`
+  # wrapper's override (#163). Not inside profiles.developer.module, or a `ci`
+  # shell entered from a session keeps the override.
+  #
+  # Order 501: after every mkBefore fragment (500), devenv's own among them,
+  # which makes the runtime dir (its src/modules/top-level.nix), and before
+  # every fragment ordered later, so a plain one (1000) or a mkAfter one sees
+  # the session's value. Another mkBefore fragment sees the override. The
+  # gate's `runtime dir` steps check a plain one.
+  enterShell = pkgs.lib.mkOrder 501 (
+    ''
+      coldlogic_runtime_base=${pkgs.lib.escapeShellArg (import ./packages/runtime-base.nix)}
+    ''
+    + builtins.readFile ./packages/runtime-dir-restore.sh
+  );
 
   # A project's gate runs `openspec validate` in CI, so `ci` gets openspec
   # too, and nothing else of the module's.
@@ -603,6 +622,18 @@ in
         assert lib.assertMsg (failed == [ ])
           "coldlogic: the generated memory settings fail their self-check: ${lib.concatStringsSep "; " failed}";
         "";
+      # "" once the settings don't name devenv's runtime dir. It reads the
+      # settings, so like memorySettingsCheck it may only be used by
+      # coldlogic:generated-files-stale.
+      runtimeDirSettingsCheck =
+        assert lib.assertMsg
+          (
+            !(lib.hasInfix config.devenv.runtime (
+              builtins.toJSON config.files."${config.claude.code.settingsPath}".json
+            ))
+          )
+          "coldlogic: the generated Claude Code settings name devenv's runtime dir (${config.devenv.runtime}), which differs between a session and a terminal, so every session would report its settings link as stale (#163)";
+        "";
     in
     {
       packages = with pkgs; [
@@ -616,6 +647,10 @@ in
         # files before it starts a session, and marks that session
         # (packages/claude-wrapper.sh).
         claude-wrapper
+        # `devenv`, ahead of the developer's own on PATH, so a session's
+        # devenv keeps its runtime dir where the sandbox can write
+        # (packages/devenv-wrapper.sh, #163).
+        devenv-wrapper
         # The shared memory store's recall hook, to run by hand, and the
         # one-off import of auto memory files, run from a terminal. Here
         # whether or not a store is configured, so the gate's shell build
@@ -636,14 +671,22 @@ in
       # enterShell still creates it. mkForce: devenv's definition has plain
       # priority, so a second plain one would conflict.
       env.PREK_HOME = lib.mkIf config.git-hooks.enable (lib.mkForce prekHome);
-      # Fails the shell's evaluation, so the gate's shell builds, when the
-      # override above is lost or outranked.
-      assertions = lib.optional config.git-hooks.enable {
-        assertion = (config.env.PREK_HOME or null) == prekHome;
-        message = "coldlogic: PREK_HOME is ${
-          config.env.PREK_HOME or "unset"
-        }, not the user's prek cache ${prekHome}, so a session's worktree commits can't run the pre-commit hook (#135)";
-      };
+      # Each fails the shell's evaluation, so the gate's shell builds: when
+      # the override above is lost or outranked, and when the `devenv` wrapper
+      # is no longer among the packages.
+      assertions =
+        lib.optional config.git-hooks.enable {
+          assertion = (config.env.PREK_HOME or null) == prekHome;
+          message = "coldlogic: PREK_HOME is ${
+            config.env.PREK_HOME or "unset"
+          }, not the user's prek cache ${prekHome}, so a session's worktree commits can't run the pre-commit hook (#135)";
+        }
+        ++ [
+          {
+            assertion = lib.any (p: (p.outPath or null) == devenv-wrapper.outPath) config.packages;
+            message = "coldlogic: the devenv wrapper is not in the developer shell's packages, so a session's devenv can't create its runtime dir in the sandbox (#163)";
+          }
+        ];
 
       claude.code = {
         enable = true;
@@ -652,12 +695,6 @@ in
           CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1";
           # What a subagent runs on when nothing else picks a model.
           CLAUDE_CODE_SUBAGENT_MODEL = lib.mkDefault "sonnet";
-          # devenv makes its runtime dir at `${XDG_RUNTIME_DIR:-/tmp}/devenv-<hash
-          # of the checkout>` before it reads this file, so only the
-          # environment that launches it can move the dir. The sandbox can't
-          # write `/tmp` and drops glob entries from allowWrite (#64), so
-          # sessions keep the dir in the devenv cache, which it allows.
-          XDG_RUNTIME_DIR = "${builtins.getEnv "HOME"}/.cache/devenv/run";
           # The checkout these settings were generated for. A session carries
           # it into every command, so a shell it enters in another checkout
           # knows the session reads its settings, `.mcp.json` and skills from
@@ -844,6 +881,15 @@ in
         command = "${prune-worktrees}/bin/coldlogic-prune-worktrees --hook --background";
       };
 
+      # Puts the `devenv` wrapper first on a session's PATH, through
+      # CLAUDE_ENV_FILE, for sessions not launched from the shell
+      # (packages/session-env.sh, #163). Runs outside the sandbox, on every
+      # source; prints nothing and exits 0.
+      claude.code.hooks.coldlogic-session-env = {
+        hookType = "SessionStart";
+        command = "${session-env}/bin/coldlogic-session-env";
+      };
+
       # Merges with the definition claude.nix writes under the same key, which
       # has no option for these. A project adds its own keys the same way.
       files."${config.claude.code.settingsPath}".json = {
@@ -929,7 +975,9 @@ in
                 "${gnupgHome}/private-keys-v1.d"
               ];
             # What `devenv shell` and the tools every shell has write to. A
-            # profile adds its toolchain's; the lists concatenate.
+            # profile adds its toolchain's; the lists concatenate. A session's
+            # devenv keeps its runtime dirs in `~/.cache/devenv/run`
+            # (packages/devenv-wrapper.sh).
             allowWrite = [
               "~/.cache/nix"
               "~/.cache/devenv"
@@ -1070,11 +1118,12 @@ in
       # and a line of a kind it doesn't know is still listed, as printed, so
       # a new kind can't make the notice go quiet.
       tasks."coldlogic:generated-files-stale" = lib.mkIf (generatedLinks != { }) {
-        # memorySettingsCheck is "", and fails evaluation if the memory
-        # settings are wrong: here, the one place that reads every generated
+        # memorySettingsCheck and runtimeDirSettingsCheck are "", and fail
+        # evaluation if the memory settings are wrong or the settings name
+        # devenv's runtime dir: here, the one place that reads every generated
         # file and feeds none of them.
         exec = ''
-          ${memorySettingsCheck}${inSession} || exit 0
+          ${memorySettingsCheck}${runtimeDirSettingsCheck}${inSession} || exit 0
           cd "$DEVENV_ROOT" || exit 0
           ${noticeFunctions}
           # 10: the session reads its own files from another checkout. Any

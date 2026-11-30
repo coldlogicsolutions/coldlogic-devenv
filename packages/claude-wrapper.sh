@@ -26,9 +26,10 @@
 # when SIGINT interrupted the refresh, 143 when SIGTERM did.
 #
 # It uses only bash builtins, `git` (`$git_bin`, a store path in the built
-# application), `mktemp` and `rm` (`$mktemp_bin` and `$rm_bin`, likewise)
-# and `devenv` (the developer's own, from PATH). The built application also
-# sets `$settings_path`, the module's `claude.code.settingsPath` relative to
+# application), `mktemp`, `rm`, `mkdir` and `chmod` (`$mktemp_bin`, `$rm_bin`,
+# `$mkdir_bin` and `$chmod_bin`, likewise) and `devenv` (the developer's own,
+# from PATH). The built application also sets `$runtime_base`
+# (runtime-base.nix), the base of a session's runtime dirs below HOME, and `$settings_path`, the module's `claude.code.settingsPath` relative to
 # the checkout, or absolute when a project sets it outside its root.
 set -euo pipefail
 
@@ -39,6 +40,9 @@ fi
 git_bin="${git_bin:-git}"
 mktemp_bin="${mktemp_bin:-mktemp}"
 rm_bin="${rm_bin:-rm}"
+mkdir_bin="${mkdir_bin:-mkdir}"
+chmod_bin="${chmod_bin:-chmod}"
+runtime_base="${runtime_base:-}"
 settings_path="${settings_path:-.claude/settings.json}"
 seen="${COLDLOGIC_WRAPPERS_RUN:-}"
 
@@ -127,6 +131,25 @@ if [ -z "$top" ] || { [ ! -f "$top/devenv.nix" ] && [ ! -f "$top/devenv.yaml" ];
   exec "$real" "$@"
 fi
 checkout="$top"
+
+# The base of a session's runtime dirs (devenv-wrapper.sh), made here, outside
+# the sandbox and before the session starts: on Linux the sandbox's allowWrite
+# entry for ~/.cache/devenv has no effect while that doesn't exist, and nothing
+# else makes it on a fresh machine (#163). Silent, and no failure stops the
+# launch. A base that is a link, not a directory or another user's is left as
+# it is; the `devenv` wrapper reports it.
+if [ -n "${HOME:-}" ] && [ -n "$runtime_base" ]; then
+  base="$HOME/$runtime_base"
+  if [ -L "$base" ]; then
+    :
+  elif [ -d "$base" ]; then
+    if [ -O "$base" ]; then
+      "$chmod_bin" 700 -- "$base" </dev/null >/dev/null 2>&1 || true
+    fi
+  elif [ ! -e "$base" ]; then
+    "$mkdir_bin" -p -m 700 -- "$base" </dev/null >/dev/null 2>&1 || true
+  fi
+fi
 
 # The refresh, in a subshell, so this directory and environment never
 # change. The two session variables are cleared so the shell's session test

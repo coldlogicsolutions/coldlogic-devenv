@@ -4,6 +4,10 @@
 # `coldlogic-session-shell` (session-shell.nix), whose build runs the cases
 # in session-shell-test.sh.
 #
+#   in-session                   0: a Claude Code session; 1: not one. Prints
+#                                nothing. For programs that can't call
+#                                in_session, such as the `devenv` wrapper
+#                                (devenv-wrapper.sh).
 #   own-checkout                 10: this checkout isn't the one the session
 #                                reads its Claude Code files from.
 #                                0: it is, or that can't be told. Callers
@@ -25,7 +29,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: coldlogic-session-shell own-checkout | notice <key> <text> | clear <key> | skip-hooks-install [<hook>...] | hooks-check [<hook>...]" >&2
+  echo "usage: coldlogic-session-shell in-session | own-checkout | notice <key> <text> | clear <key> | skip-hooks-install [<hook>...] | hooks-check [<hook>...]" >&2
   exit 2
 }
 
@@ -185,6 +189,13 @@ hooks_check() {
 cmd="${1:-}"
 [ "$#" = 0 ] || shift
 case "$cmd" in
+  in-session)
+    [ "$#" = 0 ] || usage
+    if in_session; then
+      exit 0
+    fi
+    exit 1
+    ;;
   own-checkout)
     [ "$#" = 0 ] || usage
     own_checkout
