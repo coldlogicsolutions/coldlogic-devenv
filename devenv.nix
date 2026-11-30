@@ -8,6 +8,7 @@ let
   claude-guard = import ./packages/claude-guard.nix { inherit pkgs; };
   session-relink = import ./packages/session-relink.nix { inherit pkgs; };
   session-shell = import ./packages/session-shell.nix { inherit pkgs; };
+  openspec-files = import ./packages/openspec-files.nix { inherit pkgs session-shell; };
   memory-recall = import ./packages/memory-recall.nix { inherit pkgs; };
   memory-migrate = import ./packages/memory-migrate.nix { inherit pkgs; };
   prune-worktrees = import ./packages/prune-worktrees.nix { inherit pkgs gh-app; };
@@ -1226,64 +1227,24 @@ in
         before = [ "devenv:enterShell" ];
       };
 
-      # OpenSpec's Claude Code skills and commands, generated from the
-      # module's openspec rather than tracked: the sandbox doesn't let a
-      # session write .claude/skills or .claude/commands, so git failed
-      # partway through any stash, rebase or switch that rewrote tracked
-      # copies (#32). Only where the project ignores them (adopt.sh adds the
-      # lines), so a project still tracking them never has its tree changed.
-      # Other tools' files (.agents/, .github/prompts/) are left to the
-      # project. Runs again only when openspec changes or the files are
-      # gone. A shell inside a sandboxed session can't write them, so it
-      # warns instead, once per session (packages/session-shell.sh). A
-      # session that reads its skills from another checkout (own-checkout)
-      # generates nothing here and says nothing. Never fails the shell.
+      # OpenSpec's Claude Code skills, generated from the module's openspec
+      # rather than tracked: the sandbox doesn't let a session write
+      # .claude/skills, so git failed partway through any stash, rebase or
+      # switch that rewrote tracked copies (#32). OpenSpec 2 keeps them in
+      # .agents/skills with a link to each from .claude/skills, and the
+      # script forces project scope, so nothing lands in the user's home
+      # (#144). Only where the project ignores those paths (adopt.sh adds
+      # the lines) and tracks none of them, so a project still tracking them
+      # never has its tree changed; a project with only the older lines is
+      # told to run adopt.sh. Runs again only when openspec changes or the
+      # skills are gone. A shell inside a sandboxed session can't write
+      # them, so it warns instead, once per session
+      # (packages/session-shell.sh). A session that reads its skills from
+      # another checkout (own-checkout) generates nothing here and says
+      # nothing. Never fails the shell. The logic and its tests are in
+      # packages/openspec-files.sh.
       tasks."coldlogic:openspec-files" = {
-        exec = ''
-          export PATH=${
-            pkgs.lib.makeBinPath (
-              with pkgs;
-              [
-                coreutils
-                git
-                openspec
-              ]
-            )
-          }:$PATH
-          cd "$DEVENV_ROOT" || exit 0
-          ${noticeFunctions}
-          # Only 10, which only a session gets, skips: a terminal shell, the
-          # session's own checkout and a helper that fails any other way
-          # run as before.
-          own=0
-          ${sessionShell} own-checkout || own=$?
-          [ "$own" != 10 ] || exit 0
-          [ -f openspec/config.yaml ] || exit 0
-          for f in .claude/skills/openspec-explore/SKILL.md .claude/commands/opsx/explore.md; do
-            git check-ignore -q "$f" 2>/dev/null || exit 0
-          done
-          stamp="''${DEVENV_STATE:-$DEVENV_ROOT/.devenv/state}/coldlogic-openspec"
-          want=${pkgs.openspec}
-          # Any of them, not a named one: a later openspec may rename them.
-          present=""
-          if compgen -G '.claude/skills/openspec-*/SKILL.md' >/dev/null && compgen -G '.claude/commands/opsx/*.md' >/dev/null; then
-            present=1
-          fi
-          if [ "$(cat "$stamp" 2>/dev/null)" = "$want" ] && [ -n "$present" ]; then
-            forget openspec-files
-            exit 0
-          fi
-          if out=$(DO_NOT_TRACK=1 OPENSPEC_TELEMETRY=0 openspec init --tools claude --no-animation </dev/null 2>&1); then
-            mkdir -p "$(dirname "$stamp")" 2>/dev/null && echo "$want" >"$stamp" 2>/dev/null || true
-            forget openspec-files
-          elif [ -n "$present" ]; then
-            notice openspec-files "coldlogic: OpenSpec's Claude Code skills may be out of date; enter the shell from a terminal, outside a Claude Code session, to regenerate them"
-          else
-            detail=$(printf '%s\n' "$out" | grep -m1 '^Failed' || true)
-            notice openspec-files "coldlogic: couldn't generate OpenSpec's Claude Code skills; enter the shell from a terminal, outside a Claude Code session''${detail:+$'\n'$detail}"
-          fi
-          exit 0
-        '';
+        exec = "${openspec-files}/bin/coldlogic-openspec-files ${pkgs.openspec} || true";
         before = [ "devenv:enterShell" ];
       };
     };

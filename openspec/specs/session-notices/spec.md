@@ -52,7 +52,7 @@ Tested by: `packages/session-shell-test.sh` at build; the fallback `echo` at eac
 - **THEN** the notice is printed, and the record is rewritten
 
 ### Requirement: A session's own checkout is the one its settings name
-Inside a session, the shell SHALL count a checkout as the session's own when `COLDLOGIC_SESSION_ROOT` names it, or when that can't be told: the variable unset, a path unresolvable, or the check failing. Only when the variable names a different checkout SHALL the shell treat the session-only files (the settings link, `.mcp.json`, OpenSpec's skills and commands) as not that session's concern there.
+Inside a session, the shell SHALL count a checkout as the session's own when `COLDLOGIC_SESSION_ROOT` names it, or when that can't be told: the variable unset, a path unresolvable, or the check failing. Only when the variable names a different checkout SHALL the shell treat the session-only files (the settings link, `.mcp.json`, OpenSpec's skills) as not that session's concern there.
 
 Tested by: `packages/session-shell-test.sh` at build.
 
