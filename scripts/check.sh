@@ -121,6 +121,102 @@ fixture_ci_has_openspec() {
   cp devenv.lock "$fixture" && (cd "$fixture" && devenv --profile ci shell --quiet -- bash -c '"$DEVENV_PROFILE/bin/openspec" --version')
 }
 
+# one_value PREFIX TEXT: sets `value` to the rest of the one line of TEXT that
+# starts with PREFIX. With none or several, says so and fails.
+one_value() {
+  local prefix=$1 line count=0
+  value=""
+  while IFS= read -r line; do
+    if [[ $line == "$prefix"* ]]; then
+      value=${line#"$prefix"}
+      count=$((count + 1))
+    fi
+  done <<<"$2"
+  if ((count == 0)); then
+    echo "no line of the shell's output starts with $prefix"
+    return 1
+  fi
+  if ((count > 1)); then
+    echo "$count lines of the shell's output start with $prefix"
+    return 1
+  fi
+  echo "$prefix$value"
+}
+
+# Enters a fixture's ci shell through the `devenv` wrapper, as a session would,
+# with XDG_RUNTIME_DIR naming a directory devenv can't write. The 0555 mode is
+# what makes an override that stopped reaching devenv fail here; it stops root
+# from nothing, so as root only the values are checked. The ci profile has none
+# of the developer profile's tasks (the plugin install, session linking) to run
+# in a fixture.
+#
+# HOME is a scratch directory too, so no runtime dir is left in the real
+# ~/.cache/devenv/run; the XDG directories keep Nix's and devenv's own caches
+# where they are. The base is spelled out here, not taken from
+# packages/runtime-base.nix, so the two can't drift together unseen.
+#
+# A subshell, so its EXIT trap removes the scratch directory on every path.
+fixture_runtime_dir() (
+  fixture=$1
+  if [[ -z $wrapper ]]; then
+    echo "the devenv wrapper failed to build (see \"devenv wrapper\" above)"
+    exit 1
+  fi
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/coldlogic-runtime.XXXXXX") || exit 1
+  ended=0
+  trap '
+    ended=$?
+    [[ ! -d $scratch/base ]] || chmod 755 "$scratch/base"
+    if ! rm -rf -- "$scratch"; then
+      echo "could not remove $scratch"
+      ended=1
+    fi
+    exit "$ended"
+  ' EXIT
+  mkdir "$scratch/base" "$scratch/home" || exit 1
+  chmod 555 "$scratch/base" || exit 1
+  session=(
+    COLDLOGIC_DEVENV_SESSION=1
+    XDG_RUNTIME_DIR="$scratch/base"
+    HOME="$scratch/home"
+    XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+    XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+    XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+    XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+  )
+  code=0
+  ok=0
+  # shellcheck disable=SC2016  # expanded by the shell devenv starts
+  out=$(cp devenv.lock "$fixture" && cd "$fixture" && env -u CLAUDECODE -u COLDLOGIC_FIXTURE_XDG_RUNTIME_DIR "${session[@]}" "$wrapper/bin/devenv" --profile ci shell --quiet -- bash -c 'printf "coldlogic-gate-%s=%s\n" xdg "${XDG_RUNTIME_DIR-unset}" runtime "${DEVENV_RUNTIME-unset}" fragment "${COLDLOGIC_FIXTURE_XDG_RUNTIME_DIR-unset}"') || code=$?
+  if [[ -n $(ls -A "$scratch/base") ]]; then
+    echo "devenv wrote to the caller's XDG_RUNTIME_DIR, $scratch/base"
+    ok=1
+  fi
+  if ((code != 0)); then
+    echo "entering the ci shell exited $code"
+    exit 1
+  fi
+  if ! one_value coldlogic-gate-xdg= "$out"; then
+    ok=1
+  elif [[ $value != "$scratch/base" ]]; then
+    echo "the command's XDG_RUNTIME_DIR isn't the caller's, $scratch/base"
+    ok=1
+  fi
+  if ! one_value coldlogic-gate-runtime= "$out"; then
+    ok=1
+  elif [[ $value != "$scratch/home/.cache/devenv/run/devenv-"* ]]; then
+    echo "DEVENV_RUNTIME isn't under $scratch/home/.cache/devenv/run"
+    ok=1
+  fi
+  if ! one_value coldlogic-gate-fragment= "$out"; then
+    ok=1
+  elif [[ $value != "$scratch/base" ]]; then
+    echo "a plain enterShell fragment's XDG_RUNTIME_DIR isn't the caller's, $scratch/base"
+    ok=1
+  fi
+  exit "$ok"
+)
+
 # ------------------------------------------------------------------ checks --
 with_tools "guard tests" python3 -I packages/claude-guard-test.py
 with_tools "nixfmt" nix_files_formatted
@@ -130,7 +226,8 @@ step "adopt: nixfmt" adopt_output_formatted
 
 # Builds this repository's shell, which builds every module package and so
 # runs claude-guard's, gh-app's, session-relink's, prune-worktrees',
-# claude-wrapper's, memory-recall's and memory-migrate's build-time tests, and
+# claude-wrapper's, session-shell's, devenv-wrapper's, session-env's,
+# memory-recall's and memory-migrate's build-time tests, and
 # evaluates the memory settings' self-check (memorySettingsCases) with nothing
 # configured.
 step "build: shell" devenv build shell
@@ -146,12 +243,22 @@ step "build: shell (memory store, auto memory on)" env COLDLOGIC_MEMORY_URL=http
 # env, and none of the store's server, rules, variables or hook.
 step "build: shell (auto memory off)" env COLDLOGIC_DISABLE_AUTO_MEMORY=1 devenv build shell
 
+# The wrapper, once for every fixture's `runtime dir` step, which fails when
+# it is empty.
+echo
+echo "=== devenv wrapper (scripts/devenv-wrapper-test.nix)"
+if ! wrapper=$(nix build --impure --no-link --print-out-paths -f scripts/devenv-wrapper-test.nix) || [[ ! -x $wrapper/bin/devenv ]]; then
+  wrapper=""
+  echo "--- the devenv wrapper failed to build" >&2
+fi
+
 for fixture in tests/fixtures/*/; do
   fixture=${fixture%/}
   for profile in ci developer; do
     step "build: ${fixture##*/} ($profile)" fixture_builds "$fixture" "$profile"
   done
   step "ci openspec: ${fixture##*/}" fixture_ci_has_openspec "$fixture"
+  step "runtime dir: ${fixture##*/}" fixture_runtime_dir "$fixture"
 done
 
 # ----------------------------------------------------------------- summary --
