@@ -39,6 +39,9 @@ pkgs.writeShellApplication {
   runtimeInputs = [
     gh-app-token
     pkgs.gh
+    # `stat -c`, `mktemp` and `mkdir -m` must be GNU's on macOS too, where
+    # the caller's PATH has BSD's.
+    pkgs.coreutils
   ];
   # The reference makes the build depend on the tests passing.
   text = ''

@@ -51,6 +51,13 @@
 # empty word there, and anything after a help or version option there
 # (`gh-app pr --help merge`): each would hide the subcommand from these checks.
 #
+# When gh's cache directory ($XDG_CACHE_HOME/gh, or ~/.cache/gh) can't be
+# written, as in a sandboxed session, gh runs with XDG_CACHE_HOME set to
+# ${TMPDIR:-/tmp}/gh-app-cache-<uid>, a directory of the user's with mode
+# 0700, so `gh-app run view <id> --log` works there. A directory there that
+# is a link, another user's or open to others is not used, with a warning on
+# stderr. gh-app-token keeps the caller's XDG_CACHE_HOME.
+#
 # If the App's private key is not present, this exits with a clear error
 # message on stderr.
 
@@ -389,6 +396,69 @@ fi
 
 # Exported, not passed through `env`, so the token never appears in argv.
 export GH_TOKEN="$token"
+
+# gh keeps its cache (run logs, HTTP responses) in $XDG_CACHE_HOME/gh, or
+# ~/.cache/gh, which a sandboxed session can't write: `run view --log` then
+# fails after downloading the log (#177). When that directory can't be
+# written, gh gets a private one under TMPDIR. Set here, after the token is
+# minted, so gh-app-token keeps its installation cache where it was.
+
+# gh_cache_writable <dir>: whether a file can be made in the directory, or
+# in the nearest path above it that exists. Asked by making one: `[ -w ]`
+# can say yes where a sandbox then refuses the open. Leaves nothing behind.
+gh_cache_writable() {
+  local dir="$1" probe
+  while [[ ! -e "$dir" && ! -L "$dir" ]]; do
+    case "$dir" in
+      */*)
+        dir="${dir%/*}"
+        [[ -n "$dir" ]] || dir=/
+        ;;
+      *) dir=. ;;
+    esac
+  done
+  [[ -d "$dir" ]] || return 1
+  probe="$(mktemp -- "$dir/.gh-app-probe.XXXXXX" 2>/dev/null)" || return 1
+  rm -f -- "$probe" 2>/dev/null || true
+}
+
+# gh_cache_fallback: exports XDG_CACHE_HOME for gh when its own cache can't
+# be written. Never fails and never writes to stdout: at worst gh runs as
+# it would have, after a warning.
+gh_cache_fallback() {
+  local normal base dir info
+  # As go-gh reads it: an empty value is unset, a relative one is used.
+  if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    normal="$XDG_CACHE_HOME/gh"
+  else
+    normal="${HOME:-}/.cache/gh"
+  fi
+  if gh_cache_writable "$normal"; then
+    return 0
+  fi
+  base="${TMPDIR:-/tmp}"
+  while [[ "$base" == */ && "$base" != / ]]; do base="${base%/}"; done
+  # gh's children run elsewhere: a relative cache would be a different
+  # directory for each.
+  if [[ "$base" != /* ]]; then
+    # In a subshell, so SIGPIPE (a reader that has gone) ends only that.
+    (echo "gh-app: warning: gh's cache directory $normal can't be written, and TMPDIR ($base) isn't an absolute path to put one under; gh runs with its cache as it is" >&2) || true
+    return 0
+  fi
+  dir="${base%/}/gh-app-cache-$EUID"
+  # Not -p: only this one directory is made, with its mode, in one step.
+  mkdir -m 700 -- "$dir" 2>/dev/null || true
+  # One lstat for type, owner and mode: gh replays what it finds here as
+  # GitHub's, so the directory must be this user's and closed to others,
+  # and was never open (a wrong mode is refused, not repaired).
+  info="$(stat -c '%F:%u:%a' -- "$dir" 2>/dev/null)" || info=""
+  if [[ "$info" =~ ^directory:$EUID:[0-7]?700$ ]]; then
+    export XDG_CACHE_HOME="$dir"
+    return 0
+  fi
+  (echo "gh-app: warning: gh's cache directory $normal can't be written, and $dir can't take its place: it must be a directory of yours with mode 700 (found: ${info:-nothing}); gh runs with its cache as it is" >&2) || true
+}
+gh_cache_fallback
 
 if [[ "${1:-}" == pr && "${2:-}" == approve ]]; then
   # Fixed, not read from the environment: a session can't point the checks

@@ -6,8 +6,10 @@
 # Needs bash 4 or later (macOS's /bin/bash is 3.2; the shell's is newer),
 # coreutils and jq on PATH, and no network, key or credentials.
 # Stand-ins on PATH take the place of gh-app-token (prints `stub-token`;
-# fails when the case's token-fail exists) and gh. The gh stand-in logs each
-# call to the case's `calls` file, one line per call, and answers from the
+# fails when the case's token-fail exists) and gh. The token stand-in writes
+# the XDG_CACHE_HOME it got to the case's `token-cache`, and the gh stand-in
+# appends the one it got to `gh-cache`, one line per call, each `unset` when
+# the variable isn't set. The gh stand-in logs each call to the case's `calls` file, one line per call, and answers from the
 # case's files, running the caller's own `--jq` filter over them with jq, so
 # the script's filters are what's tested:
 #
@@ -46,7 +48,7 @@ root="$(cd "$root" && pwd -P)"
 trap 'rm -rf "$root"' EXIT
 
 # Also run by hand inside a session or a shell, which may set these.
-unset GH_APP_KEY GH_APP_APPROVER GH_TOKEN GITHUB_TOKEN GH_REPO GH_HOST
+unset GH_APP_KEY GH_APP_APPROVER GH_TOKEN GITHUB_TOKEN GH_REPO GH_HOST XDG_CACHE_HOME
 
 bash_bin="$(command -v bash)"
 outer_path="$PATH"
@@ -66,6 +68,7 @@ url="https://github.com/$slug/pull/12"
 stubs="$root/stubs"
 mkdir -p "$stubs"
 printf '#!%s\n%s\n' "$bash_bin" '
+echo "${XDG_CACHE_HOME-unset}" >"$STUB_DIR/token-cache"
 : >"$STUB_DIR/token-called"
 [ ! -e "$STUB_DIR/token-fail" ] || { echo "gh-app-token: stub failure" >&2; exit 1; }
 [ -f "$GH_APP_KEY" ] || { echo "gh-app-token: stub got no key" >&2; exit 1; }
@@ -77,6 +80,7 @@ printf '#!%s\n%s\n' "$bash_bin" '
   printf "\n"
 } >>"$STUB_DIR/calls"
 echo "${GH_TOKEN-unset}" >"$STUB_DIR/token"
+echo "${XDG_CACHE_HOME-unset}" >>"$STUB_DIR/gh-cache"
 filter=.
 method=GET
 endpoint=""
@@ -187,6 +191,11 @@ fresh() {
   n=$((n + 1))
   case_dir="$root/case$n"
   mkdir -p "$case_dir/home"
+  mkdir -p "$case_dir/tmp"
+  home="$case_dir/home"
+  tmp="$case_dir/tmp"
+  xdg="unset"
+  cwd=""
   : >"$case_dir/key.pem"
   : >"$case_dir/calls"
   pr_json OPEN false derekjw false >"$case_dir/pr.json"
@@ -201,8 +210,12 @@ fresh() {
 run() {
   code=0
   out="$(
-    export STUB_DIR="$case_dir" STUB_SLUG="$slug" HOME="$case_dir/home" GH_APP_KEY="$key"
-    export PATH="$stubs:$outer_path"
+    export STUB_DIR="$case_dir" STUB_SLUG="$slug" HOME="$home" GH_APP_KEY="$key"
+    export TMPDIR="$tmp"
+    # A case may put a stand-in of its own in bin.
+    export PATH="$case_dir/bin:$stubs:$outer_path"
+    if [ "$xdg" = unset ]; then unset XDG_CACHE_HOME; else export XDG_CACHE_HOME="$xdg"; fi
+    [ -z "$cwd" ] || cd "$cwd"
     "$bash_bin" -o errexit -o nounset -o pipefail "$script" "$@" 2>"$case_dir/stderr"
   )" || code=$?
 }
@@ -716,6 +729,28 @@ first_call_is() {
 }
 # calls_are <n>: gh was called n times.
 calls_are() { [ "$(wc -l <"$case_dir/calls")" -eq "$1" ]; }
+# gh_cache_is <value>: gh ran, and got that XDG_CACHE_HOME at every call.
+gh_cache_is() {
+  local l
+  [ -s "$case_dir/gh-cache" ] || return 1
+  while IFS= read -r l; do
+    if [ "$l" != "$1" ]; then return 1; fi
+  done <"$case_dir/gh-cache"
+}
+# token_cache_is <value>: gh-app-token got that XDG_CACHE_HOME.
+token_cache_is() { [ -f "$case_dir/token-cache" ] && [ "$(<"$case_dir/token-cache")" = "$1" ]; }
+warned() { says "gh-app: warning: gh's cache directory"; }
+# alt: the directory that takes the place of gh's cache directory.
+uid="$(id -u)"
+alt() { echo "$tmp/gh-app-cache-$uid"; }
+# empty_dir <dir>: the directory exists and holds nothing, hidden or not.
+empty_dir() { [ -d "$1" ] && [ -z "$(ls -A "$1")" ]; }
+# unwritable_home: gh's cache directory can't be made, by any user: the home
+# is a regular file.
+unwritable_home() {
+  : >"$case_dir/file"
+  home="$case_dir/file"
+}
 
 # (v) the PR: the approver asked for a review, then auto-merge turned on
 # through the checks `pr merge --auto` makes, in that order.
@@ -972,7 +1007,7 @@ run_unwritable() {
   code=0
   out=""
   env --default-signal=PIPE STUB_DIR="$case_dir" STUB_SLUG="$slug" HOME="$case_dir/home" \
-    GH_APP_KEY="$key" PATH="$stubs:$outer_path" \
+    TMPDIR="$case_dir/tmp" GH_APP_KEY="$key" PATH="$stubs:$outer_path" \
     "$bash_bin" -o errexit -o nounset -o pipefail "$script" "$@" \
     2>"$case_dir/stderr" 1>&"$unwritable" || code=$?
 }
@@ -1085,6 +1120,271 @@ for missing in key token; do
     check "(y) ... no token asked for" [ ! -e "$case_dir/token-called" ]
   done
 done
+
+# ------------------------------------------------------------- gh's cache --
+# (n) gh's cache directory can be written: gh gets XDG_CACHE_HOME as it was,
+# and nothing is made or left anywhere.
+fresh
+run issue view 5
+check "(n) a cache that can be written: exit 0" exits 0
+check "(n) ... gh's XDG_CACHE_HOME stays unset" gh_cache_is unset
+check "(n) ... and the token's" token_cache_is unset
+check "(n) ... nothing on stderr" [ ! -s "$case_dir/stderr" ]
+check "(n) ... nothing under TMPDIR" empty_dir "$tmp"
+check "(n) ... nothing left in the home" empty_dir "$home"
+fresh
+unwritable_home
+xdg="$case_dir/xdg"
+mkdir "$xdg"
+run issue view 5
+check "(n) the caller's own cache: gh gets it" gh_cache_is "$case_dir/xdg"
+check "(n) ... nothing left in it" empty_dir "$case_dir/xdg"
+check "(n) ... nothing under TMPDIR" empty_dir "$tmp"
+fresh
+xdg=""
+run issue view 5
+check "(n) an empty XDG_CACHE_HOME, a home that can be written: gh gets it" gh_cache_is ""
+check "(n) ... nothing under TMPDIR" empty_dir "$tmp"
+fresh
+xdg=rel
+cwd="$case_dir"
+run issue view 5
+check "(n) a relative XDG_CACHE_HOME: gh gets it" gh_cache_is rel
+check "(n) ... it isn't made" [ ! -e "$case_dir/rel" ]
+check "(n) ... nothing under TMPDIR" empty_dir "$tmp"
+
+# gh's cache directory can't be written: gh gets the one under TMPDIR, and
+# the token still gets the caller's.
+fresh
+unwritable_home
+run issue view 5
+check "(n) a cache that can't be written: exit 0" exits 0
+check "(n) ... gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+check "(n) ... the token's stays unset" token_cache_is unset
+check "(n) ... its mode is 700" [ "$(stat -c %a "$(alt)")" = 700 ]
+check "(n) ... nothing on stderr" [ ! -s "$case_dir/stderr" ]
+check "(n) ... nothing on stdout" [ -z "$out" ]
+check "(n) ... passed to gh as given" call_is "issue view 5"
+# Again, with the directory there. When the first call made none, the checks
+# fail, not the test.
+: >"$(alt)/kept" || true
+run issue view 5
+check "(n) a second call: the same directory" gh_cache_is "$(alt)"
+check "(n) ... with what was in it" [ -e "$(alt)/kept" ]
+fresh
+unwritable_home
+xdg="$case_dir/file/sub"
+run issue view 5
+check "(n) the caller's own cache can't be written: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+check "(n) ... the token gets the caller's" token_cache_is "$case_dir/file/sub"
+fresh
+unwritable_home
+xdg=""
+run issue view 5
+check "(n) an empty XDG_CACHE_HOME, a home that can't be written: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+check "(n) ... the token gets the caller's" token_cache_is ""
+fresh
+: >"$case_dir/file"
+xdg=file/sub
+cwd="$case_dir"
+run issue view 5
+check "(n) a relative XDG_CACHE_HOME that can't be written: gh gets an absolute path" gh_cache_is "$(alt)"
+create_case
+unwritable_home
+run pr create --title t --body b
+check "(n) pr create: exit 0" exits 0
+check "(n) ... the URL, and only it, on stdout" [ "$out" = "$url" ]
+check "(n) ... every gh call gets the directory under TMPDIR" gh_cache_is "$(alt)"
+check "(n) ... auto-merge on" call_is "$auto_call"
+check "(n) ... nothing on stderr" [ ! -s "$case_dir/stderr" ]
+
+# A directory that isn't private, or can't be made: not used, with a warning.
+fresh
+unwritable_home
+mkdir -m 755 "$(alt)"
+run issue view 5
+check "(n) a directory open to others: exit 0" exits 0
+check "(n) ... not used" gh_cache_is unset
+check "(n) ... says so" warned
+check "(n) ... naming it" says "$(alt)"
+check "(n) ... nothing on stdout" [ -z "$out" ]
+check "(n) ... its mode isn't changed" [ "$(stat -c %a "$(alt)")" = 755 ]
+check "(n) ... gh was called once" calls_are 1
+fresh
+unwritable_home
+mkdir -m 700 "$case_dir/real"
+ln -s "$case_dir/real" "$(alt)"
+run issue view 5
+check "(n) a link: not used" gh_cache_is unset
+check "(n) ... says so" warned
+check "(n) ... nothing written through it" empty_dir "$case_dir/real"
+fresh
+unwritable_home
+: >"$(alt)"
+run issue view 5
+check "(n) a file: not used" gh_cache_is unset
+check "(n) ... says so" warned
+check "(n) ... exit 0" exits 0
+# A directory another user owns can't be made here, so `stat` reports one.
+fresh
+unwritable_home
+mkdir -m 700 "$(alt)"
+mkdir "$case_dir/bin"
+printf '#!%s\necho "directory:%s:700"\n' "$bash_bin" "$((uid + 1))" >"$case_dir/bin/stat"
+chmod +x "$case_dir/bin/stat"
+run issue view 5
+check "(n) another user's directory: not used" gh_cache_is unset
+check "(n) ... says so" warned
+fresh
+unwritable_home
+tmp="$case_dir/none/x"
+run issue view 5
+check "(n) a TMPDIR that doesn't exist: not used" gh_cache_is unset
+check "(n) ... says so" warned
+check "(n) ... and isn't made" [ ! -e "$case_dir/none" ]
+fresh
+unwritable_home
+tmp=rel
+cwd="$case_dir"
+run issue view 5
+check "(n) a relative TMPDIR: not used" gh_cache_is unset
+check "(n) ... says so" warned
+check "(n) ... and isn't made" [ ! -e "$case_dir/rel" ]
+fresh
+unwritable_home
+tmp="$case_dir/tmp/"
+run issue view 5
+check "(n) a TMPDIR with a trailing slash: used without it" gh_cache_is "$case_dir/tmp/gh-app-cache-$uid"
+# gh's own result stands.
+fresh
+unwritable_home
+mkdir -m 755 "$(alt)"
+rm "$case_dir/pr.json"
+run pr view 12
+check "(n) refused, and gh fails: gh's exit code" exits 1
+check "(n) ... gh's message" says "no pull requests found"
+check "(n) ... and the warning" warned
+check "(n) ... nothing on stdout" [ -z "$out" ]
+# A call its arguments refuse makes nothing.
+fresh
+unwritable_home
+run pr approve abc
+check "(n) pr approve abc: refused by its arguments" refused "gh-app: usage: gh-app pr approve"
+check "(n) ... nothing made under TMPDIR" empty_dir "$tmp"
+# A dangling link where a directory should be: gh couldn't make it either.
+fresh
+ln -s "$case_dir/nowhere" "$case_dir/link"
+home="$case_dir/link"
+run issue view 5
+check "(n) a home that is a dangling link: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+# A relative TMPDIR that exists is refused for being relative.
+fresh
+unwritable_home
+mkdir "$case_dir/rel"
+tmp=rel
+cwd="$case_dir"
+run issue view 5
+check "(n) a relative TMPDIR that exists: not used" gh_cache_is unset
+check "(n) a relative TMPDIR that exists: says so" warned
+check "(n) a relative TMPDIR that exists: nothing made in it" empty_dir "$case_dir/rel"
+# A file with the right mode is refused for being a file.
+fresh
+unwritable_home
+: >"$(alt)"
+chmod 700 "$(alt)"
+run issue view 5
+check "(n) a file with mode 700: not used" gh_cache_is unset
+check "(n) a file with mode 700: says so" warned
+# All of what stat prints must match.
+fresh
+unwritable_home
+mkdir -m 700 "$(alt)"
+mkdir "$case_dir/bin"
+printf '#!%s\necho "directory:%s:7000"\n' "$bash_bin" "$uid" >"$case_dir/bin/stat"
+chmod +x "$case_dir/bin/stat"
+run issue view 5
+check "(n) more after the mode than expected: not used" gh_cache_is unset
+check "(n) more after the mode than expected: says so" warned
+# A sandbox that refuses the open where the mode allows it.
+fresh
+mkdir "$case_dir/bin"
+printf '#!%s\necho "mktemp: refused" >&2\nexit 1\n' "$bash_bin" >"$case_dir/bin/mktemp"
+chmod +x "$case_dir/bin/mktemp"
+run issue view 5
+check "(n) a probe refused in a writable home: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+check "(n) a probe refused in a writable home: nothing on stderr" [ ! -s "$case_dir/stderr" ]
+# run_no_stderr <closed|gone> <args...>: as run, with stderr closed, or a
+# pipe whose reader has gone. Nothing is captured from it, so the case's
+# `stderr` is empty. The pipe is a FIFO opened for reading by this shell only,
+# which then closes that end: there is no reader process to race with.
+# SIGPIPE gets its default action, as in run_unwritable.
+run_no_stderr() {
+  local to=-
+  code=0
+  : >"$case_dir/stderr"
+  if [ "$1" = gone ]; then
+    mkfifo "$case_dir/fifo"
+    exec 7<>"$case_dir/fifo"
+    exec 8>"$case_dir/fifo"
+    exec 7>&-
+    to=8
+  fi
+  shift
+  out="$(
+    env --default-signal=PIPE ${cwd:+-C "$cwd"} STUB_DIR="$case_dir" STUB_SLUG="$slug" HOME="$home" \
+      TMPDIR="$tmp" GH_APP_KEY="$key" PATH="$stubs:$outer_path" \
+      "$bash_bin" -o errexit -o nounset -o pipefail "$script" "$@" 2>&"$to"
+  )" || code=$?
+  exec 8>&-
+}
+# A warning that can't be printed doesn't stop gh.
+for stream in closed gone; do
+  for warning in refused relative; do
+    fresh
+    unwritable_home
+    case "$warning" in
+      refused) mkdir -m 755 "$(alt)" ;;
+      relative)
+        tmp=rel
+        cwd="$case_dir"
+        ;;
+    esac
+    run_no_stderr "$stream" issue view 5
+    check "(n) stderr $stream, the $warning warning: exit 0" exits 0
+    check "(n) stderr $stream, the $warning warning: gh ran" call_is "issue view 5"
+    check "(n) stderr $stream, the $warning warning: its cache as it was" gh_cache_is unset
+  done
+done
+# The walk up from a missing directory ends at `/`, not at the current
+# directory. The stand-ins for mktemp and mkdir make nothing, so no user and
+# no mutant of the script leaves anything in `/` through them.
+if [ "$uid" = 0 ]; then
+  echo "skip (n) a missing directory in /: uid 0"
+else
+  fresh
+  mkdir -m 700 "$(alt)"
+  xdg=/gh-app-test-no-such-dir
+  cwd="$case_dir"
+  mkdir "$case_dir/bin"
+  printf '#!%s\nprintf "%%s\\n" "${@: -1}" >"$STUB_DIR/probed"\nexit 1\n' "$bash_bin" >"$case_dir/bin/mktemp"
+  printf '#!%s\nexit 1\n' "$bash_bin" >"$case_dir/bin/mkdir"
+  chmod +x "$case_dir/bin/mktemp" "$case_dir/bin/mkdir"
+  run issue view 5
+  check "(n) a missing directory in /: the probe is in /" [ "$(<"$case_dir/probed")" = "//.gh-app-probe.XXXXXX" ]
+  check "(n) a missing directory in /: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+  check "(n) a missing directory in /: it isn't made" [ ! -e /gh-app-test-no-such-dir ]
+fi
+# The nearest thing to a sandbox's refusal: a directory that can't be written.
+if [ "$uid" = 0 ]; then
+  echo "skip (n) a read-only cache: uid 0 ignores modes"
+else
+  fresh
+  mkdir -p "$home/.cache/gh"
+  chmod 555 "$home/.cache/gh"
+  run issue view 5
+  check "(n) a read-only cache: gh gets the directory under TMPDIR" gh_cache_is "$(alt)"
+  chmod 755 "$home/.cache/gh"
+fi
 
 # ------------------------------------------------------------ everything else --
 fresh
