@@ -235,9 +235,9 @@ step "openspec layout" openspec_layout
 # Builds this repository's shell, which builds every module package and so
 # runs claude-guard's, gh-app's, session-relink's, prune-worktrees',
 # claude-wrapper's, session-shell's, devenv-wrapper's, session-env's,
-# openspec-files', memory-recall's and memory-migrate's build-time tests, and
-# evaluates the memory settings' self-check (memorySettingsCases) with nothing
-# configured.
+# openspec-files', rex-names', memory-recall's and memory-migrate's build-time
+# tests, and evaluates the memory settings' self-check (memorySettingsCases)
+# with nothing configured.
 step "build: shell" devenv build shell
 # The same with the shared memory store configured and auto memory off, so the
 # self-check reads the configured settings too. Nothing contacts the host: the
