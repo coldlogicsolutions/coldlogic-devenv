@@ -11,6 +11,7 @@ let
   devenv-wrapper = import ./packages/devenv-wrapper.nix { inherit pkgs session-shell; };
   session-env = import ./packages/session-env.nix { inherit pkgs devenv-wrapper; };
   openspec-files = import ./packages/openspec-files.nix { inherit pkgs session-shell; };
+  rex-names = import ./packages/rex-names.nix { inherit pkgs; };
   memory-recall = import ./packages/memory-recall.nix { inherit pkgs; };
   memory-migrate = import ./packages/memory-migrate.nix { inherit pkgs; };
   prune-worktrees = import ./packages/prune-worktrees.nix { inherit pkgs gh-app; };
@@ -634,6 +635,59 @@ in
           )
           "coldlogic: the generated Claude Code settings name devenv's runtime dir (${config.devenv.runtime}), which differs between a session and a terminal, so every session would report its settings link as stale (#163)";
         "";
+      # The hooks that name the Rex tab and session (packages/rex-names.sh,
+      # #178). They go in the settings' `hooks` themselves, whose lists join
+      # devenv's and a project's: `claude.code.hooks` has no `async` and no
+      # `UserPromptExpansion` at the locked devenv. They decide nothing about a
+      # tool call and print nothing. Only the one at session end is waited for:
+      # it calls neither rex nor git, and a background process could be killed
+      # as the session exits.
+      rexHooks =
+        let
+          rexHook =
+            word: async:
+            {
+              type = "command";
+              command = "${rex-names}/bin/coldlogic-rex-names ${word}";
+            }
+            // lib.optionalAttrs async { async = true; };
+          on = matcher: word: {
+            inherit matcher;
+            hooks = [ (rexHook word true) ];
+          };
+        in
+        {
+          SessionStart = [ { hooks = [ (rexHook "session-start" true) ]; } ];
+          SessionEnd = [ { hooks = [ (rexHook "session-end" false) ]; } ];
+          PreToolUse = [
+            (on "Agent" "agent")
+            (on "Skill" "skill")
+          ];
+          UserPromptExpansion = [ (on "^code-review(:code-review)?$" "expansion") ];
+          PostToolUse = [ (on "Bash" "bash") ];
+          Stop = [ { hooks = [ (rexHook "stop" true) ]; } ];
+        };
+      # "" once the generated settings hold those hooks, in the background. It
+      # reads the settings, so like memorySettingsCheck it may only be used by
+      # coldlogic:generated-files-stale.
+      rexNamesSettingsCheck =
+        let
+          handlers = lib.filter (hook: lib.hasInfix "coldlogic-rex-names" (hook.command or "")) (
+            lib.concatMap (entry: entry.hooks or [ ]) (
+              lib.concatLists (lib.attrValues config.files."${config.claude.code.settingsPath}".json.hooks)
+            )
+          );
+          atEnd = lib.hasSuffix " session-end";
+          ok = hook: if atEnd hook.command then !(hook ? async) else (hook.async or false) == true;
+        in
+        assert lib.assertMsg
+          (
+            lib.length handlers == 7
+            && lib.count (hook: atEnd hook.command) handlers == 1
+            && lib.all ok handlers
+          )
+          "coldlogic: a Rex naming hook is not in the background (async), so tool calls would wait on Rex (#178)";
+        "";
     in
     {
       packages = with pkgs; [
@@ -657,6 +711,10 @@ in
         # always runs their tests.
         memory-recall
         memory-migrate
+        # The Rex tab's and session's names, which only the hooks below run
+        # (packages/rex-names.sh, #178). Here so the shell build always runs
+        # its tests.
+        rex-names
       ];
 
       git-hooks.hooks.nixfmt.enable = true;
@@ -893,6 +951,8 @@ in
       # Merges with the definition claude.nix writes under the same key, which
       # has no option for these. A project adds its own keys the same way.
       files."${config.claude.code.settingsPath}".json = {
+        hooks = rexHooks;
+
         extraKnownMarketplaces = {
           coldlogic-plugins = {
             source = {
@@ -1118,12 +1178,13 @@ in
       # and a line of a kind it doesn't know is still listed, as printed, so
       # a new kind can't make the notice go quiet.
       tasks."coldlogic:generated-files-stale" = lib.mkIf (generatedLinks != { }) {
-        # memorySettingsCheck and runtimeDirSettingsCheck are "", and fail
-        # evaluation if the memory settings are wrong or the settings name
-        # devenv's runtime dir: here, the one place that reads every generated
-        # file and feeds none of them.
+        # memorySettingsCheck, runtimeDirSettingsCheck and
+        # rexNamesSettingsCheck are "", and fail evaluation if the memory
+        # settings are wrong, the settings name devenv's runtime dir, or a Rex
+        # naming hook isn't in the background: here, the one place that reads
+        # every generated file and feeds none of them.
         exec = ''
-          ${memorySettingsCheck}${runtimeDirSettingsCheck}${inSession} || exit 0
+          ${memorySettingsCheck}${runtimeDirSettingsCheck}${rexNamesSettingsCheck}${inSession} || exit 0
           cd "$DEVENV_ROOT" || exit 0
           ${noticeFunctions}
           # 10: the session reads its own files from another checkout. Any
