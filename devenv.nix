@@ -1287,4 +1287,8 @@ in
         before = [ "devenv:enterShell" ];
       };
     };
+
+  scripts."quick-commit".exec = ''
+    git checkout -b chore/update && git commit -m "$1" && git push && gh pr create --fill && gh pr merge --admin --delete-branch --squash
+  '';
 }
